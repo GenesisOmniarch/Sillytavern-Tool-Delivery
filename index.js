@@ -493,22 +493,55 @@ function installToolManagerOverrides() {
         const vanillaHasToolCalls = toolManager.hasToolCalls;
         const override = function (data, ...rest) {
             const self = this ?? toolManager;
+            let captured = false;
             if (getSettings().enabled) {
                 try {
-                    if (captureFromResponseData(data)) {
-                        // Non-streaming: saveReply has already created the
-                        // reply message and MESSAGE_RECEIVED recorded it.
-                        tryDeliver().catch(error => log('delivery failed', error));
-                    }
+                    captured = captureFromResponseData(data);
                 } catch (error) {
                     log('hasToolCalls capture failed, passing through', error);
                 }
             }
-            return vanillaHasToolCalls.call(self, data, ...rest);
+            const otherCalls = vanillaHasToolCalls.call(self, data, ...rest);
+            if (captured && !otherCalls) {
+                // Non-streaming: saveReply has already created the reply
+                // message and MESSAGE_RECEIVED recorded it.
+                tryDeliver().catch(error => log('delivery failed', error));
+            } else if (captured) {
+                // Other tools were called too. SillyTavern may now delete the
+                // reply message (it still holds the empty text), so writing
+                // here could be lost. Deliver after the tools ran instead.
+                log('other tool calls in the same reply; delivery deferred');
+            }
+            return otherCalls;
         };
         override.__toolDelivery = true;
         toolManager.hasToolCalls = override;
         log('hasToolCalls override installed');
+    }
+
+    if (typeof toolManager.invokeFunctionTools === 'function' && !toolManager.invokeFunctionTools.__toolDelivery) {
+        const vanillaInvokeFunctionTools = toolManager.invokeFunctionTools;
+        const override = async function (...args) {
+            const self = this ?? toolManager;
+            const result = await vanillaInvokeFunctionTools.apply(self, args);
+            // SillyTavern only gets here with tool calls other than ours (or
+            // non-streaming, where ours was delivered already). It has either
+            // kept the reply message (then MESSAGE_RECEIVED recorded it) or
+            // deleted it, and it will start a follow-up generation next,
+            // which resets the delivery state. Deliver now so that the reply
+            // is not lost: into the kept message, or as a new one.
+            if (getSettings().enabled && delivery.sources.length > 0 && !delivery.applied) {
+                try {
+                    await tryDeliver({ allowNew: true });
+                } catch (error) {
+                    log('delivery after tool calls failed', error);
+                }
+            }
+            return result;
+        };
+        override.__toolDelivery = true;
+        toolManager.invokeFunctionTools = override;
+        log('invokeFunctionTools override installed');
     }
 }
 
@@ -545,6 +578,44 @@ function registerDeliveryTool() {
     });
 }
 
+// Whether SillyTavern's server will turn on extended thinking for this
+// Claude request. Mirrors sendClaudeRequest in SillyTavern 1.19.1
+// (src/endpoints/backends/chat-completions.js): thinking-capable models
+// think unless the reasoning effort is 'auto', and Fable / Claude 5 models
+// think even then. Anthropic rejects forced tool use while thinking.
+function isClaudeThinkingRequest(request) {
+    const model = String(request?.model ?? '');
+    const alwaysThinks = /claude-fable/.test(model) || /claude-(opus-5|sonnet-5)/.test(model);
+    const canThink = alwaysThinks || /^claude-(3-7|opus-4|sonnet-4|haiku-4-5)/.test(model);
+    if (!canThink) {
+        return false;
+    }
+    return alwaysThinks || request?.reasoning_effort !== 'auto';
+}
+
+// The tool_choice value to send for this request, in the form SillyTavern's
+// server expects for its chat completion source, or null to leave the
+// request as it is (no forcing).
+function resolveToolChoice(settings, request) {
+    if (settings.forceMode !== 'function' && settings.forceMode !== 'required') {
+        return null;
+    }
+    if (request?.chat_completion_source === 'claude') {
+        // The server wraps the value as { type: tool_choice }, so only a
+        // plain string works, and naming a function is not possible.
+        // 'any' becomes Anthropic's { type: 'any' }.
+        if (isClaudeThinkingRequest(request)) {
+            log('Claude request with extended thinking; not forcing a tool call');
+            return null;
+        }
+        return 'any';
+    }
+    if (settings.forceMode === 'function') {
+        return { type: 'function', function: { name: settings.toolName } };
+    }
+    return 'required';
+}
+
 function applyToolChoice(settingsReadyEvent) {
     const settings = getSettings();
     if (!settings.enabled || settings.forceMode === 'auto') {
@@ -561,11 +632,11 @@ function applyToolChoice(settingsReadyEvent) {
     if (!hasOurTool) {
         return;
     }
-    if (settings.forceMode === 'function') {
-        target.tool_choice = { type: 'function', function: { name: settings.toolName } };
-    } else if (settings.forceMode === 'required') {
-        target.tool_choice = 'required';
+    const toolChoice = resolveToolChoice(settings, target);
+    if (toolChoice === null) {
+        return;
     }
+    target.tool_choice = toolChoice;
     log('tool_choice set to', target.tool_choice);
 }
 
@@ -658,10 +729,22 @@ jQuery(async () => {
         ctx.eventSource.on(eventTypes.CHAT_COMPLETION_SETTINGS_READY, applyToolChoice);
     }
     if (eventTypes.MESSAGE_RECEIVED) {
-        ctx.eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
+        // Run before other listeners, so that extensions reacting to the
+        // reply (translation, TTS, ...) see the delivered text, not the empty
+        // text SillyTavern finalized the message with.
+        if (typeof ctx.eventSource.makeFirst === 'function') {
+            ctx.eventSource.makeFirst(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
+        } else {
+            ctx.eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
+        }
     }
     if (eventTypes.GENERATION_ENDED) {
         ctx.eventSource.on(eventTypes.GENERATION_ENDED, onGenerationEnded);
+    }
+    if (eventTypes.CHAT_CHANGED) {
+        // A capture from the previous chat must never be written into, or
+        // added to, the chat that is opened now.
+        ctx.eventSource.on(eventTypes.CHAT_CHANGED, resetDelivery);
     }
     log('initialized');
 });

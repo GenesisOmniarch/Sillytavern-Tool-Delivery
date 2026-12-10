@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import {
     createSillyTavern, STREAM_ERROR, toolArgs, toolCallStream, contentStream,
-    toolCallResponse, contentResponse,
+    toolCallResponse, contentResponse, mixedToolCallStream, mixedToolCallResponse,
 } from './st-sim.mjs';
 
 const USER_TEXT = 'ユーザーの発言です。';
@@ -216,6 +216,90 @@ await test('fallback / overrides unavailable, non-streaming', async () => {
     assertCleanHistory(st, 2);
     assertUserIntact(st);
     assert.equal(st.chat[1].mes, REPLY);
+});
+
+// ---- write_reply together with another tool ------------------------------
+
+const DICE_RESULT = '4';
+const FOLLOW_UP = 'ダイスの結果を受けた続きです。';
+
+async function mixedChat() {
+    const st = await freshChat({ settings: { forceMode: 'required' } });
+    st.registerTool({ name: 'roll_dice', description: 'Roll a die', parameters: { type: 'object', properties: {} }, action: async () => DICE_RESULT });
+    return st;
+}
+
+function assertReplyKeptOnce(st) {
+    const hits = st.chat.filter(m => m.mes === REPLY);
+    assert.equal(hits.length, 1, `reply should be in the chat exactly once: ${JSON.stringify(st.chat.map(m => m.mes))}`);
+    assert.equal(hits[0].is_user, false);
+}
+
+await test('streaming / write_reply plus another tool keeps the reply through the tool loop', async () => {
+    const st = await mixedChat();
+    await st.generateStreaming('normal', mixedToolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    assert.equal(st.stats.toolLoopRegenerations, 1, 'the other tool still runs its follow-up generation');
+    assertReplyKeptOnce(st);
+    // SillyTavern now starts the follow-up generation for the tool result.
+    await st.generateStreaming('normal', contentStream(FOLLOW_UP));
+    await st.settle();
+    assertUserIntact(st);
+    assertReplyKeptOnce(st);
+    assert.deepEqual(st.chat.map(m => m.mes), [USER_TEXT, REPLY, FOLLOW_UP]);
+});
+
+await test('non-streaming / write_reply plus another tool keeps the reply through the tool loop', async () => {
+    const st = await mixedChat();
+    await st.generateNonStreaming('normal', mixedToolCallResponse(toolArgs(REPLY)));
+    await st.settle();
+    assert.equal(st.stats.toolLoopRegenerations, 1, 'the other tool still runs its follow-up generation');
+    assertReplyKeptOnce(st);
+    await st.generateNonStreaming('normal', contentResponse(FOLLOW_UP));
+    await st.settle();
+    assertUserIntact(st);
+    assertReplyKeptOnce(st);
+    assert.deepEqual(st.chat.map(m => m.mes), [USER_TEXT, REPLY, FOLLOW_UP]);
+});
+
+// ---- tool_choice per chat completion source --------------------------------
+
+const NAMED = { type: 'function', function: { name: 'write_reply' } };
+for (const [label, forceMode, request, expected] of [
+    ['openai, Force write_reply', 'function', { chat_completion_source: 'openai' }, NAMED],
+    ['openai, Force any tool', 'required', { chat_completion_source: 'openai' }, 'required'],
+    ['openai, Auto', 'auto', { chat_completion_source: 'openai' }, 'auto'],
+    ['makersuite, Force write_reply', 'function', { chat_completion_source: 'makersuite', model: 'gemini-2.5-pro' }, NAMED],
+    ['claude without thinking, Force write_reply', 'function', { chat_completion_source: 'claude', model: 'claude-3-5-sonnet-20241022' }, 'any'],
+    ['claude without thinking, Force any tool', 'required', { chat_completion_source: 'claude', model: 'claude-3-5-sonnet-20241022' }, 'any'],
+    ['claude 3.7 with effort auto (no thinking)', 'function', { chat_completion_source: 'claude', model: 'claude-3-7-sonnet-20250219', reasoning_effort: 'auto' }, 'any'],
+    ['claude 3.7 with effort medium (thinking)', 'function', { chat_completion_source: 'claude', model: 'claude-3-7-sonnet-20250219', reasoning_effort: 'medium' }, 'auto'],
+    ['claude opus 4.5 with effort high (thinking)', 'required', { chat_completion_source: 'claude', model: 'claude-opus-4-5', reasoning_effort: 'high' }, 'auto'],
+    ['claude 5 always thinks', 'function', { chat_completion_source: 'claude', model: 'claude-opus-5-5', reasoning_effort: 'auto' }, 'auto'],
+    ['claude fable always thinks', 'function', { chat_completion_source: 'claude', model: 'claude-fable-5-1', reasoning_effort: 'auto' }, 'auto'],
+]) {
+    await test(`tool_choice / ${label}`, async () => {
+        const st = await freshChat({ settings: { forceMode }, request });
+        await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
+        await st.settle();
+        // 'auto' is what SillyTavern itself sends when nothing is forced.
+        assert.deepEqual(st.lastRequest.tool_choice, expected);
+        assert.equal(st.chat[1].mes, REPLY);
+    });
+}
+
+// ---- Listener order --------------------------------------------------------
+
+await test('streaming / listeners registered before the extension see the delivered text', async () => {
+    const seen = [];
+    const st = await freshChat({
+        beforeLoad: (eventSource, EVENTS) => {
+            eventSource.on(EVENTS.MESSAGE_RECEIVED, (id) => { seen.push(st.chat[id].mes); });
+        },
+    });
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    assert.deepEqual(seen, [REPLY]);
 });
 
 // ---- Report --------------------------------------------------------------

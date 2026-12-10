@@ -17,6 +17,7 @@ export const EVENTS = {
     GENERATION_ENDED: 'generation_ended',
     MESSAGE_RECEIVED: 'message_received',
     CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
+    CHAT_CHANGED: 'chat_id_changed',
 };
 
 export const STREAM_ERROR = Symbol('stream error');
@@ -27,6 +28,14 @@ function createEventSource() {
         on(event, fn) {
             if (!listeners.has(event)) listeners.set(event, []);
             listeners.get(event).push(fn);
+        },
+        // Like SillyTavern's EventEmitter.makeFirst.
+        makeFirst(event, fn) {
+            if (!listeners.has(event)) listeners.set(event, []);
+            const list = listeners.get(event);
+            const idx = list.indexOf(fn);
+            if (idx > -1) list.splice(idx, 1);
+            list.unshift(fn);
         },
         // Like SillyTavern: listeners run in order, each one awaited.
         async emit(event, ...args) {
@@ -146,8 +155,13 @@ function createToolManager() {
 }
 
 // Creates a fresh SillyTavern instance with the extension loaded.
-export async function createSillyTavern({ exposeToolManager = true, settings = {} } = {}) {
+// `request` adds fields to every Chat Completion request, e.g.
+// { chat_completion_source: 'claude', model: 'claude-...' }.
+// `beforeLoad(eventSource, EVENTS)` runs before the extension is loaded, to
+// register listeners the way earlier-loaded extensions would.
+export async function createSillyTavern({ exposeToolManager = true, settings = {}, request = {}, beforeLoad = null } = {}) {
     const eventSource = createEventSource();
+    if (beforeLoad) beforeLoad(eventSource, EVENTS);
     const ToolManager = createToolManager();
     const chat = [];
     const extensionSettings = {};
@@ -225,7 +239,7 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         await eventSource.emit(EVENTS.GENERATION_STARTED, type, {}, false);
         stopButtonVisible = true;
         const tools = ['quiet', 'impersonate', 'continue'].includes(type) ? [] : ToolManager.getRequestTools();
-        const generateData = { messages: [] };
+        const generateData = { chat_completion_source: 'openai', model: 'gpt-test', ...request, messages: [] };
         if (tools.length) {
             generateData.tools = tools;
             generateData.tool_choice = 'auto';
@@ -325,6 +339,9 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         chat,
         stats,
         internals,
+        eventSource,
+        registerTool: def => ToolManager.registerFunctionTool(def),
+        changeChat: () => eventSource.emit(EVENTS.CHAT_CHANGED, 'other-chat'),
         get lastRequest() { return lastRequest; },
         addUserMessage,
         addCharMessage,
@@ -386,4 +403,21 @@ export function toolCallResponse(args, name = 'write_reply') {
 
 export function contentResponse(text) {
     return { choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: text } }] };
+}
+
+// Streaming chunks with write_reply (index 0) and another tool (index 1)
+// in the same reply.
+export function mixedToolCallStream(args, { otherName = 'roll_dice', otherArgs = '{}' } = {}) {
+    const chunks = toolCallStream(args).slice(0, -1);
+    chunks.push({ choices: [{ index: 0, delta: { tool_calls: [
+        { index: 1, id: 'call_2', type: 'function', function: { name: otherName, arguments: otherArgs } },
+    ] } }] });
+    chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+    return chunks;
+}
+
+export function mixedToolCallResponse(args, { otherName = 'roll_dice', otherArgs = '{}' } = {}) {
+    const data = toolCallResponse(args);
+    data.choices[0].message.tool_calls.push({ id: 'call_2', type: 'function', function: { name: otherName, arguments: otherArgs } });
+    return data;
 }
