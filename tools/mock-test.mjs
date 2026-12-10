@@ -9,6 +9,7 @@
 // - history contains no function call.
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
     createSillyTavern, STREAM_ERROR, toolArgs, toolCallStream, contentStream,
     toolCallResponse, contentResponse, mixedToolCallStream, mixedToolCallResponse,
@@ -589,41 +590,124 @@ function assertNoBodies(entries, ...texts) {
     }
 }
 
-await test('debug log / entries recorded with debug on, without message bodies', async () => {
-    const st = await geminiChat({ settings: { debug: true } });
+const SECRET_PRESET = { temperature: 1.234, min_p: 0.0789, max_tokens: 54321, reasoning_effort: 'high', top_p: 0.9123 };
+
+await test('debug log / request, decisions and summary, without bodies or preset values', async () => {
+    const st = await geminiChat({ settings: { debug: true }, request: SECRET_PRESET });
     await st.generateStreaming('normal', geminiToolCallStream(REPLY));
+    await st.settle();
+    st.internals.flushSummary();
     await st.generateStreaming('normal', geminiMalformedStream(`Malformed function call: print(default_api.write_reply(text=${JSON.stringify(REPLY)}))`));
     await st.settle();
+    st.internals.flushSummary();
     const entries = st.internals.getLogEntries();
     const joined = entries.join('\n');
-    assert.match(joined, /tool_choice set to/);
-    assert.match(joined, /message text written/);
-    assert.match(joined, /salvaging from finishMessage/);
+    assert.match(joined, /Sillytavern-tool-delivery-extension \d+\.\d+\.\d+/, 'startup: extension version');
+    assert.match(joined, /SillyTavern 1\.19\.0/, 'startup: SillyTavern version');
+    assert.match(joined, /ToolManager hooks: parseToolCalls, hasToolCalls, invokeFunctionTools/);
+    assert.match(joined, /#1 generation started: normal/);
+    assert.match(joined, /#1 request: source=makersuite, model=gemini-2\.5-pro, streaming, tools=\[write_reply\]/);
+    assert.match(joined, /#1 tool_choice set to/);
+    assert.match(joined, /#1 write_reply call started \(streaming/);
+    assert.match(joined, /#1 finish reason: STOP/);
+    assert.match(joined, /== #1 normal: delivered: written into the reply \(\d+ chars\)/);
+    assert.match(joined, /#2 finish reason: MALFORMED_FUNCTION_CALL/);
+    assert.match(joined, /== #2 normal: delivered: written into the reply, salvaged from a failed Gemini call/);
     assert.ok(entries.every(e => /^\d\d:\d\d:\d\d /.test(e)), 'entries start with a time');
     assertNoBodies(entries, REPLY, USER_TEXT);
+    for (const value of Object.values(SECRET_PRESET)) {
+        assert.ok(!joined.includes(String(value)), `preset value must not be logged: ${value}`);
+    }
+    assert.ok(!/temperature|min_p|max_tokens|reasoning|top_p/.test(joined), 'no preset keys either');
+});
+
+await test('debug log / passthrough, Auto mode and other tools are explained', async () => {
+    const st = await freshChat({ settings: { debug: true, forceMode: 'auto' } });
+    await st.generateStreaming('normal', contentStream(REPLY));
+    await st.settle();
+    st.internals.flushSummary();
+    st.registerTool({ name: 'roll_dice', description: 'Roll', parameters: { type: 'object', properties: {} }, action: async () => '4' });
+    await st.generateStreaming('normal', mixedToolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    st.internals.flushSummary();
+    const joined = st.internals.getLogEntries().join('\n');
+    assert.match(joined, /#1 mode Auto: tool_choice left as "auto", the model decides/);
+    assert.match(joined, /== #1 normal: passed through: no write_reply call, the model wrote plain text \(\d+ chars\)/);
+    assert.match(joined, /#2 other tool call in the reply: roll_dice/);
+    assert.match(joined, /== #2 normal: delivered: added as a new message .*other tools: roll_dice/);
+    assertNoBodies(st.internals.getLogEntries(), REPLY, USER_TEXT);
+});
+
+await test('debug log / clean-up changes are reported as lengths only', async () => {
+    const st = await freshChat({ settings: { debug: true }, regexScripts: REGEX });
+    await st.generateNonStreaming('normal', toolCallResponse(toolArgs(RAW_WITH_NOISE)));
+    await st.settle();
+    st.internals.flushSummary();
+    const joined = st.internals.getLogEntries().join('\n');
+    assert.match(joined, new RegExp(`${RAW_WITH_NOISE.length} -> ${REPLY.length} chars after clean-up`));
+    assert.match(joined, /write_reply captured from the non-streaming response \(OpenAI-compatible\)/);
+    assertNoBodies(st.internals.getLogEntries(), REPLY, USER_TEXT);
+});
+
+await test('debug log / error messages are masked', async () => {
+    const st = await freshChat({ settings: { debug: true }, regexScripts: [[/./g, () => { throw new Error(`bad input "${REPLY}" here`); }]] });
+    await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
+    await st.settle();
+    const entries = st.internals.getLogEntries();
+    assert.ok(entries.some(e => /\[x\] cleanUpMessage failed; writing the text as captured Error: \(details hidden: may contain text\)/.test(e)), entries.join('\n'));
+    assertNoBodies(entries, REPLY);
+    assert.equal(st.chat[1].mes, REPLY, 'still delivered');
+});
+
+await test('debug log / harmless error messages are kept', async () => {
+    const st = await freshChat({ settings: { debug: true }, regexScripts: [[/./g, () => { throw new TypeError("Cannot read properties of undefined (reading 'mes')"); }]] });
+    await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
+    await st.settle();
+    assert.ok(st.internals.getLogEntries().some(e => e.includes("TypeError: Cannot read properties of undefined (reading 'mes')")));
 });
 
 await test('debug log / nothing recorded with debug off', async () => {
     const st = await freshChat();
     await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)));
     await st.settle();
+    st.internals.flushSummary();
     assert.deepEqual(st.internals.getLogEntries(), []);
 });
 
-await test('debug log / warnings are recorded even with debug off', async () => {
+await test('debug log / problems are recorded even with debug off', async () => {
     const st = await freshChat({ stModules: false });
     const entries = st.internals.getLogEntries();
-    assert.equal(entries.length, 1);
-    assert.match(entries[0], /\[!\] cleanUpMessage is not available/);
+    const levels = st.internals.getLogLevels();
+    assert.ok(levels.every(level => level === 'warn' || level === 'error'), levels.join(','));
+    assert.ok(entries.some(e => /\[!\] cleanUpMessage is not available/.test(e)));
+    assert.ok(entries.some(e => /\[x\] script\.js not loadable/.test(e)));
 });
 
-await test('debug log / keeps only the newest 200 entries', async () => {
+await test('debug log / keeps only the newest 300 entries', async () => {
     const st = await freshChat({ settings: { debug: true } });
     for (let i = 0; i < 70; i++) {
         await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
     }
     await st.settle();
-    assert.equal(st.internals.getLogEntries().length, 200);
+    assert.equal(st.internals.getLogEntries().length, 300);
+});
+
+await test('debug log / environment lines for copying', async () => {
+    const st = await freshChat({ request: SECRET_PRESET });
+    await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
+    const lines = st.internals.getEnvironmentLines().join('\n');
+    assert.match(lines, /SillyTavern 1\.19\.0/);
+    assert.match(lines, /settings: enabled=true, mode=function, salvage=true, preview=true, debug=false/);
+    assert.match(lines, /last request: source=openai, model=gpt-test, non-streaming/);
+    for (const value of Object.values(SECRET_PRESET)) {
+        assert.ok(!lines.includes(String(value)), `preset value must not be in the environment lines: ${value}`);
+    }
+});
+
+await test('version / EXTENSION_VERSION matches manifest.json', async () => {
+    const st = await createSillyTavern();
+    const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+    assert.equal(st.internals.EXTENSION_VERSION, manifest.version);
 });
 
 // ---- Report --------------------------------------------------------------

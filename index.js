@@ -27,6 +27,8 @@
 // from there instead.
 
 const EXTENSION_NAME = 'tool_delivery';
+// Keep in sync with manifest.json (the mock test checks it).
+const EXTENSION_VERSION = '0.3.0';
 
 const defaultSettings = {
     enabled: true,
@@ -86,16 +88,42 @@ function fillMissingSettings() {
 // ---- Debug log ----------------------------------------------------------------
 // Debug messages go to the browser console and to a log box in the settings
 // panel, so that they can be read where no developer tools are available
-// (phones). Messages only carry states and lengths, never message bodies.
-const LOG_LIMIT = 200;
+// (phones).
+//
+// What is logged: states, decisions and their reasons, character counts,
+// the chat completion source, the model name, tool names and finish
+// reasons. What is never logged: message text (replies, user messages,
+// prompts, finishMessage), and preset names or values (temperature, Min P,
+// max tokens, reasoning effort, ...). Error messages can quote the text that
+// caused them, so quoted parts are masked before logging.
+//
+// Levels: info and summary are recorded with debug logging on; warn and
+// error are always recorded.
+const LOG_LIMIT = 300;
 const logEntries = [];
+const LOG_PREFIX = { info: '', summary: '== ', warn: '[!] ', error: '[x] ' };
+
+// Error messages can echo the text that caused them. Keep a message only
+// when it cannot hold such text: one short line of plain ASCII whose only
+// quoted parts are identifiers (as in "reading 'mes'"). Otherwise only the
+// error type is logged.
+const HIDDEN_DETAILS = '(details hidden: may contain text)';
+
+function maskText(text) {
+    const message = String(text);
+    const withoutIdentifiers = message.replace(/'[A-Za-z_$][\w$.]*'/g, '');
+    if (message.length > 160 || /[\r\n]/.test(message) || /[^\x20-\x7E]/.test(message) || /["'`]/.test(withoutIdentifiers)) {
+        return HIDDEN_DETAILS;
+    }
+    return message;
+}
 
 function formatLogArg(arg) {
     if (typeof arg === 'string') {
         return arg;
     }
     if (arg instanceof Error) {
-        return `${arg.name}: ${arg.message}`;
+        return `${arg.name}: ${maskText(arg.message)}`;
     }
     if (arg === undefined) {
         return 'undefined';
@@ -109,8 +137,11 @@ function formatLogArg(arg) {
 
 function addLogEntry(level, args) {
     const time = new Date().toTimeString().slice(0, 8);
-    const line = `${time} ${level === 'warn' ? '[!] ' : ''}${args.map(formatLogArg).join(' ')}`;
-    logEntries.push(line);
+    const line = `${time} ${LOG_PREFIX[level] ?? ''}${args.map(formatLogArg).join(' ')}`;
+    // The console gets the same formatted line, never raw objects.
+    const consoleMethod = level === 'warn' || level === 'error' ? console.warn : console.log;
+    consoleMethod('[ToolDelivery]', line.slice(9));
+    logEntries.push({ level, line });
     if (logEntries.length > LOG_LIMIT) {
         logEntries.splice(0, logEntries.length - LOG_LIMIT);
     }
@@ -119,19 +150,40 @@ function addLogEntry(level, args) {
 
 function log(...args) {
     if (getSettings().debug) {
-        console.log('[ToolDelivery]', ...args);
-        addLogEntry('log', args);
+        addLogEntry('info', args);
+    }
+}
+
+// One line per generation: what happened in the end.
+function logSummary(...args) {
+    if (getSettings().debug) {
+        addLogEntry('summary', args);
+    }
+}
+
+function showLogPanel() {
+    if (typeof document !== 'undefined') {
+        document.getElementById('tool_delivery_log_panel')?.style.removeProperty('display');
     }
 }
 
 // Problems the user should know about: always logged, debug or not.
 function warn(...args) {
-    console.warn('[ToolDelivery]', ...args);
     addLogEntry('warn', args);
-    // Show the log box even with debug logging off.
-    if (typeof document !== 'undefined') {
-        document.getElementById('tool_delivery_log_panel')?.style.removeProperty('display');
-    }
+    showLogPanel();
+}
+
+function logError(...args) {
+    addLogEntry('error', args);
+    showLogPanel();
+}
+
+let logFilter = 'all';
+
+function getVisibleLogLines() {
+    return logEntries
+        .filter(entry => logFilter === 'all' || entry.level !== 'info')
+        .map(entry => entry.line);
 }
 
 function getLogBox() {
@@ -144,7 +196,7 @@ function renderLogBox() {
         return;
     }
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 4;
-    box.value = logEntries.join('\n');
+    box.value = getVisibleLogLines().join('\n');
     if (atBottom) {
         box.scrollTop = box.scrollHeight;
     }
@@ -155,8 +207,25 @@ function clearLog() {
     renderLogBox();
 }
 
+// Versions, this extension's settings and the last request's connection,
+// put on top of a copied log so that a report is complete. No presets.
+function getEnvironmentLines() {
+    const settings = getSettings();
+    const lines = [
+        `Sillytavern-tool-delivery-extension ${EXTENSION_VERSION}`,
+        `SillyTavern ${getClientVersion() ?? 'unknown'}`,
+        `settings: enabled=${settings.enabled}, mode=${settings.forceMode}, salvage=${settings.salvage}, preview=${settings.streamPreview}, debug=${settings.debug}`,
+        `ToolManager hooks: ${installedHooks.length ? installedHooks.join(', ') : 'none (fallback: tool action)'}`,
+        `SillyTavern modules: clean-up=${stModules.cleanUpMessage ? 'yes' : 'no'}, auto-swipe check=${stModules.generatedTextFiltered ? 'yes' : 'no'}`,
+    ];
+    if (lastRequest) {
+        lines.push(`last request: source=${lastRequest.source}, model=${lastRequest.model}, ${lastRequest.stream ? 'streaming' : 'non-streaming'}`);
+    }
+    return lines;
+}
+
 async function copyLog() {
-    const text = logEntries.join('\n');
+    const text = [...getEnvironmentLines(), '', ...getVisibleLogLines()].join('\n');
     try {
         await navigator.clipboard.writeText(text);
     } catch {
@@ -172,6 +241,118 @@ async function copyLog() {
         }
     }
     globalThis.toastr?.info?.(getUiText().logCopied);
+}
+
+// ---- Generation trace ---------------------------------------------------------
+// What happened during the current generation, for the debug log summary.
+// Holds no text, only states, names and counts.
+let traceCounter = 0;
+let trace = null;
+// Connection of the last chat completion request (source, model, streaming).
+let lastRequest = null;
+const SUMMARY_DELAY_MS = 1500;
+
+function newTrace(type) {
+    flushSummary();
+    trace = {
+        id: ++traceCounter,
+        type,
+        startedAt: Date.now(),
+        expectingRequest: true,
+        request: null,
+        toolChoice: null,
+        chunks: 0,
+        callSeen: false,
+        otherCalls: new Set(),
+        finishReasons: new Set(),
+        format: null,
+        deferred: false,
+        result: null,
+        summaryTimer: null,
+        summarized: false,
+    };
+    return trace;
+}
+
+function scheduleSummary() {
+    if (!trace || trace.summarized) {
+        return;
+    }
+    if (trace.summaryTimer !== null) {
+        clearTimeout(trace.summaryTimer);
+    }
+    trace.summaryTimer = setTimeout(flushSummary, SUMMARY_DELAY_MS);
+}
+
+function noteFinishReason(reason) {
+    if (!trace || typeof reason !== 'string' || !reason || trace.finishReasons.has(reason)) {
+        return;
+    }
+    trace.finishReasons.add(reason);
+    log(`#${trace.id} finish reason: ${reason}`);
+}
+
+function noteOtherCall(name) {
+    if (!trace || !name || trace.otherCalls.has(name)) {
+        return;
+    }
+    trace.otherCalls.add(name);
+    log(`#${trace.id} other tool call in the reply: ${name}`);
+}
+
+function describeOutcome() {
+    if (delivery.applied && trace.result) {
+        const { method, kind, length, cleanedLength } = trace.result;
+        const how = method === 'written' ? 'written into the reply' : 'added as a new message';
+        const salvage = kind === 'complete' ? '' : kind === 'truncated' ? ', salvaged from cut-off arguments' : ', salvaged from a failed Gemini call';
+        const cleanUp = cleanedLength === length ? '' : `, ${length} -> ${cleanedLength} chars after clean-up`;
+        return `delivered: ${how}${salvage} (${cleanedLength} chars${cleanUp})`;
+    }
+    if (delivery.sources.length > 0) {
+        return 'write_reply seen, but it held no usable text: nothing written';
+    }
+    const message = delivery.targetId === null ? null : getCtx().chat?.[delivery.targetId];
+    const length = typeof message?.mes === 'string' ? message.mes.length : 0;
+    if (length > 0) {
+        return `passed through: no write_reply call, the model wrote plain text (${length} chars)`;
+    }
+    return 'empty: no write_reply call and no text';
+}
+
+function flushSummary() {
+    if (!trace || trace.summarized) {
+        return;
+    }
+    if (trace.summaryTimer !== null) {
+        clearTimeout(trace.summaryTimer);
+        trace.summaryTimer = null;
+    }
+    trace.summarized = true;
+    const parts = [describeOutcome()];
+    if (trace.request) {
+        parts.push(`${trace.request.source}, ${trace.request.stream ? 'streaming' : 'non-streaming'}`);
+    }
+    if (trace.toolChoice !== null) {
+        parts.push(`tool_choice ${JSON.stringify(trace.toolChoice)}`);
+    }
+    if (trace.finishReasons.size) {
+        parts.push(`finish: ${[...trace.finishReasons].join(', ')}`);
+    }
+    if (trace.otherCalls.size) {
+        parts.push(`other tools: ${[...trace.otherCalls].join(', ')}`);
+    }
+    if (delivery.stopped) {
+        parts.push('stopped by the user');
+    }
+    parts.push(`${((Date.now() - trace.startedAt) / 1000).toFixed(1)}s`);
+    logSummary(`#${trace.id} ${trace.type}: ${parts.join(' | ')}`);
+    // Hints for the outcomes that need the user's attention.
+    if (!delivery.applied && delivery.sources.length === 0 && trace.finishReasons.has('MALFORMED_FUNCTION_CALL')) {
+        log(`#${trace.id} hint: Gemini failed to write a function call, and it was not write_reply (or salvage is off)`);
+    }
+    if (trace.request && !trace.request.hasOurTool) {
+        log(`#${trace.id} hint: write_reply was not in the request; check that function calling is enabled`);
+    }
 }
 
 const SIMPLE_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
@@ -444,6 +625,7 @@ function resetDelivery() {
     delivery.targetRef = null;
     delivery.targetLocked = false;
     delivery.stopped = false;
+    delivery.captureKind = 'complete';
 }
 
 function getCallName(call) {
@@ -491,17 +673,26 @@ function readSource(source, allowSalvage) {
 function getCapturedText({ quiet = false } = {}) {
     const parts = [];
     const allowSalvage = getSettings().salvage !== false;
+    let kind = 'complete';
     for (const source of delivery.sources) {
         const result = readSource(source, allowSalvage);
         if (result && result.text.length > 0) {
-            if (!quiet && !result.complete) {
-                log('arguments were truncated; salvaged length', result.text.length);
-            }
-            if (!quiet && Object.hasOwn(source, 'malformed')) {
-                log('text salvaged from a malformed Gemini function call; length', result.text.length);
+            if (Object.hasOwn(source, 'malformed')) {
+                kind = 'malformed';
+                if (!quiet) {
+                    log('text salvaged from a failed Gemini function call; length', result.text.length, result.complete ? '' : '(cut off)');
+                }
+            } else if (!result.complete) {
+                kind = kind === 'malformed' ? kind : 'truncated';
+                if (!quiet) {
+                    log('arguments were cut off; salvaged length', result.text.length);
+                }
             }
             parts.push(result.text);
         }
+    }
+    if (!quiet) {
+        delivery.captureKind = kind;
     }
     if (!quiet && delivery.sources.length > 1) {
         log('multiple delivery calls captured:', delivery.sources.length);
@@ -515,7 +706,18 @@ function getCapturedText({ quiet = false } = {}) {
 const stModules = {
     cleanUpMessage: null,
     generatedTextFiltered: null,
+    script: null,
 };
+
+// SillyTavern's version, e.g. "1.19.0" (from CLIENT_VERSION in script.js,
+// "SillyTavern:1.19.0:...").
+function getClientVersion() {
+    const clientVersion = stModules.script?.CLIENT_VERSION;
+    return typeof clientVersion === 'string' ? (clientVersion.split(':')[1] ?? null) : null;
+}
+
+// Names of the ToolManager functions this extension hooks into.
+const installedHooks = [];
 
 // Third-party extensions are served from /scripts/extensions/third-party/<name>/.
 const ST_SCRIPT_PATH = '../../../../script.js';
@@ -529,11 +731,12 @@ const importModule = typeof __toolDeliveryImport === 'function' ? __toolDelivery
 async function loadStModules() {
     try {
         const script = await importModule(ST_SCRIPT_PATH);
+        stModules.script = script ?? null;
         if (typeof script?.cleanUpMessage === 'function') {
             stModules.cleanUpMessage = script.cleanUpMessage;
         }
     } catch (error) {
-        log('script.js not loadable; replies are written without clean-up', error);
+        logError('script.js not loadable; replies are written without clean-up', error);
     }
     try {
         const powerUser = await importModule(ST_POWER_USER_PATH);
@@ -541,7 +744,7 @@ async function loadStModules() {
             stModules.generatedTextFiltered = powerUser.generatedTextFiltered;
         }
     } catch (error) {
-        log('power-user.js not loadable; auto-swipe is not checked', error);
+        logError('power-user.js not loadable; auto-swipe is not checked', error);
     }
     if (!stModules.cleanUpMessage) {
         warn('cleanUpMessage is not available: "AI Output" regex scripts and trimming are not applied to delivered replies.');
@@ -564,7 +767,7 @@ function postProcess(text, { final = true } = {}) {
             displayIncompleteSentences: !final,
         });
     } catch (error) {
-        log('cleanUpMessage failed; writing the text as captured', error);
+        logError('cleanUpMessage failed; writing the text as captured', error);
         return text;
     }
 }
@@ -626,6 +829,9 @@ async function tryDeliver({ allowNew = false } = {}) {
         return false;
     }
     const text = postProcess(captured);
+    if (trace) {
+        trace.result = { kind: delivery.captureKind, length: captured.length, cleanedLength: text.length };
+    }
     const chat = getCtx().chat;
     const message = delivery.targetId === null ? undefined : chat?.[delivery.targetId];
     const targetIsLive = !!message && message === delivery.targetRef;
@@ -634,9 +840,13 @@ async function tryDeliver({ allowNew = false } = {}) {
         delivery.applied = true;
         stopPreview();
         const messageId = delivery.targetId;
+        if (trace?.result) {
+            trace.result.method = 'written';
+        }
         writeIntoMessage(messageId, message, text);
         await saveChat();
         scheduleAutoSwipe(messageId, message, text);
+        scheduleSummary();
         return true;
     }
     if (targetIsLive || allowNew) {
@@ -645,8 +855,12 @@ async function tryDeliver({ allowNew = false } = {}) {
         delivery.applied = true;
         stopPreview();
         log(targetIsLive ? 'target is not a character message; adding a new one' : 'no live target; adding a new message');
+        if (trace?.result) {
+            trace.result.method = 'added';
+        }
         await appendNewMessage(text);
         await saveChat();
+        scheduleSummary();
         return true;
     }
     return false;
@@ -664,9 +878,10 @@ function scheduleAutoSwipe(messageId, message, text) {
     try {
         filtered = stModules.generatedTextFiltered(text);
     } catch (error) {
-        log('auto-swipe check failed', error);
+        logError('auto-swipe check failed', error);
     }
     if (!filtered) {
+        log('auto-swipe: delivered reply passes the filter; kept');
         return;
     }
     setTimeout(() => {
@@ -791,6 +1006,29 @@ function syncVisibleCalls(realCalls, shadow) {
     });
 }
 
+// Debug trace of one streamed chunk: our call appearing, other tools'
+// calls, finish reasons. Names and reasons only.
+function traceStreamChunk(parsed, visibleCalls) {
+    if (!trace || !getSettings().debug) {
+        return;
+    }
+    trace.chunks++;
+    if (!trace.callSeen && delivery.sources.length > 0) {
+        trace.callSeen = true;
+        log(`#${trace.id} write_reply call started (streaming, chunk ${trace.chunks})`);
+    }
+    for (const call of visibleCalls[0] ?? []) {
+        noteOtherCall(getCallName(call));
+    }
+    for (const choice of Array.isArray(parsed?.choices) ? parsed.choices : []) {
+        noteFinishReason(choice?.finish_reason);
+    }
+    if (Array.isArray(parsed?.candidates)) {
+        noteFinishReason(parsed.candidates[0]?.finishReason);
+    }
+    noteFinishReason(parsed?.delta?.stop_reason);
+}
+
 // Gemini streaming: a chunk finishing with MALFORMED_FUNCTION_CALL carries
 // the call the model tried to write in finishMessage. SillyTavern ignores it
 // (the reply ends up empty); keep it as a source to salvage the text from.
@@ -800,10 +1038,10 @@ function captureMalformedGeminiCall(parsed) {
         return;
     }
     if (!candidate.finishMessage.includes(getSettings().toolName)) {
-        log('malformed Gemini function call for another tool; ignored');
+        log('Gemini reported a failed (malformed) call of another tool; ignored');
         return;
     }
-    log('Gemini reported a malformed function call; salvaging from finishMessage');
+    log('Gemini reported a failed (malformed) write_reply call; salvaging from finishMessage');
     addSource({ malformed: candidate.finishMessage });
 }
 
@@ -811,6 +1049,10 @@ function captureMalformedGeminiCall(parsed) {
 // arguments. Returns true when something was captured.
 function captureFromResponseData(data) {
     let captured = false;
+    let format = null;
+    if (trace && Array.isArray(data?.choices)) {
+        noteFinishReason(data.choices[0]?.finish_reason);
+    }
 
     // OpenAI-compatible: choices[index 0].message.tool_calls
     if (Array.isArray(data?.choices)) {
@@ -822,7 +1064,9 @@ function captureFromResponseData(data) {
                 if (isDeliveryCall(call)) {
                     addSource(call);
                     captured = true;
+                    format = 'OpenAI-compatible';
                 } else {
+                    noteOtherCall(getCallName(call));
                     remaining.push(call);
                 }
             }
@@ -836,7 +1080,11 @@ function captureFromResponseData(data) {
             if (part?.functionCall && isDeliveryCall(part.functionCall)) {
                 addSource({ raw: part.functionCall.args ?? '' });
                 captured = true;
+                format = 'Gemini';
                 return false;
+            }
+            if (part?.functionCall) {
+                noteOtherCall(getCallName(part.functionCall));
             }
             return true;
         });
@@ -849,8 +1097,10 @@ function captureFromResponseData(data) {
             if (isDeliveryCall(call)) {
                 addSource(call);
                 captured = true;
+                format = 'Cohere';
                 return false;
             }
+            noteOtherCall(getCallName(call));
             return true;
         });
         if (remaining.length !== calls.length) {
@@ -864,12 +1114,20 @@ function captureFromResponseData(data) {
             if (block?.type === 'tool_use' && isDeliveryCall(block)) {
                 addSource({ raw: block.input ?? '' });
                 captured = true;
+                format = 'Claude';
                 return false;
+            }
+            if (block?.type === 'tool_use') {
+                noteOtherCall(getCallName(block));
             }
             return true;
         });
     }
 
+    if (captured && trace) {
+        trace.format = format;
+        log(`#${trace.id} write_reply captured from the non-streaming response (${format})`);
+    }
     return captured;
 }
 
@@ -877,7 +1135,7 @@ function installToolManagerOverrides() {
     const ctx = getCtx();
     const toolManager = ctx.ToolManager ?? SillyTavern.ToolManager;
     if (!toolManager) {
-        log('ToolManager not available; relying on tool action capture');
+        warn('ToolManager is not available; falling back to the tool action (no salvage of cut-off replies)');
         return;
     }
 
@@ -899,21 +1157,26 @@ function installToolManagerOverrides() {
             try {
                 syncVisibleCalls(toolCalls, shadow);
             } catch (error) {
-                log('parseToolCalls sync failed, passing through', error);
+                logError('parseToolCalls sync failed, passing through', error);
                 toolCalls.length = 0;
                 shadow.forEach((calls, index) => { toolCalls[index] = calls; });
             }
             try {
+                traceStreamChunk(parsed, toolCalls);
+            } catch (error) {
+                logError('stream trace failed', error);
+            }
+            try {
                 captureMalformedGeminiCall(parsed);
             } catch (error) {
-                log('malformed call capture failed', error);
+                logError('malformed call capture failed', error);
             }
             schedulePreview();
             return result;
         };
         override.__toolDelivery = true;
         toolManager.parseToolCalls = override;
-        log('parseToolCalls override installed');
+        installedHooks.push('parseToolCalls');
     }
 
     if (typeof toolManager.hasToolCalls === 'function' && !toolManager.hasToolCalls.__toolDelivery) {
@@ -925,15 +1188,20 @@ function installToolManagerOverrides() {
                 try {
                     captured = captureFromResponseData(data);
                 } catch (error) {
-                    log('hasToolCalls capture failed, passing through', error);
+                    logError('hasToolCalls capture failed, passing through', error);
                 }
             }
             const otherCalls = vanillaHasToolCalls.call(self, data, ...rest);
             if (captured && !otherCalls) {
                 // Non-streaming: saveReply has already created the reply
                 // message and MESSAGE_RECEIVED recorded it.
-                tryDeliver().catch(error => log('delivery failed', error));
-            } else if (captured) {
+                tryDeliver().catch(error => logError('delivery failed', error));
+            }
+            scheduleSummary();
+            if (captured && otherCalls) {
+                if (trace) {
+                    trace.deferred = true;
+                }
                 // Other tools were called too. SillyTavern may now delete the
                 // reply message (it still holds the empty text), so writing
                 // here could be lost. Deliver after the tools ran instead.
@@ -943,7 +1211,7 @@ function installToolManagerOverrides() {
         };
         override.__toolDelivery = true;
         toolManager.hasToolCalls = override;
-        log('hasToolCalls override installed');
+        installedHooks.push('hasToolCalls');
     }
 
     if (typeof toolManager.invokeFunctionTools === 'function' && !toolManager.invokeFunctionTools.__toolDelivery) {
@@ -961,14 +1229,14 @@ function installToolManagerOverrides() {
                 try {
                     await tryDeliver({ allowNew: true });
                 } catch (error) {
-                    log('delivery after tool calls failed', error);
+                    logError('delivery after tool calls failed', error);
                 }
             }
             return result;
         };
         override.__toolDelivery = true;
         toolManager.invokeFunctionTools = override;
-        log('invokeFunctionTools override installed');
+        installedHooks.push('invokeFunctionTools');
     }
 }
 
@@ -1032,7 +1300,7 @@ function resolveToolChoice(settings, request) {
         // plain string works, and naming a function is not possible.
         // 'any' becomes Anthropic's { type: 'any' }.
         if (isClaudeThinkingRequest(request)) {
-            log('Claude request with extended thinking; not forcing a tool call');
+            log('Claude request with extended thinking: Anthropic rejects forced tool calls, so not forcing');
             return null;
         }
         return 'any';
@@ -1045,26 +1313,59 @@ function resolveToolChoice(settings, request) {
 
 function applyToolChoice(settingsReadyEvent) {
     const settings = getSettings();
-    if (!settings.enabled || settings.forceMode === 'auto') {
-        return;
-    }
     const target = settingsReadyEvent?.settings ?? settingsReadyEvent;
     if (!target || typeof target !== 'object') {
         return;
     }
     // Only force when our tool is actually in the request (quiet,
     // impersonate and continue generations carry no tools).
-    const hasOurTool = Array.isArray(target.tools)
-        && target.tools.some(tool => tool?.function?.name === settings.toolName);
+    const toolNames = Array.isArray(target.tools) ? target.tools.map(tool => tool?.function?.name).filter(Boolean) : [];
+    const hasOurTool = toolNames.includes(settings.toolName);
+    traceRequest(target, toolNames, hasOurTool);
+    const label = trace && trace.request?.target === target ? `#${trace.id} ` : '';
+    if (!settings.enabled) {
+        log(`${label}extension disabled: request left as it is`);
+        return;
+    }
     if (!hasOurTool) {
+        log(`${label}write_reply is not in this request (function calling off, or a quiet / impersonate / continue generation): nothing forced`);
+        return;
+    }
+    if (settings.forceMode === 'auto') {
+        log(`${label}mode Auto: tool_choice left as ${JSON.stringify(target.tool_choice ?? null)}, the model decides`);
+        noteToolChoice(target);
         return;
     }
     const toolChoice = resolveToolChoice(settings, target);
-    if (toolChoice === null) {
-        return;
+    if (toolChoice !== null) {
+        target.tool_choice = toolChoice;
+        log(`${label}tool_choice set to`, target.tool_choice);
+    } else {
+        log(`${label}tool_choice left as ${JSON.stringify(target.tool_choice ?? null)}`);
     }
-    target.tool_choice = toolChoice;
-    log('tool_choice set to', target.tool_choice);
+    noteToolChoice(target);
+}
+
+function noteToolChoice(target) {
+    if (trace && trace.request?.target === target) {
+        trace.toolChoice = target.tool_choice ?? null;
+    }
+}
+
+// Records the connection of a request: source, model, streaming, tool
+// names. Nothing from the preset (no sampler values, no prompt).
+function traceRequest(target, toolNames, hasOurTool) {
+    const source = String(target.chat_completion_source ?? 'unknown');
+    const model = String(target.model ?? 'unknown');
+    const stream = !!target.stream;
+    lastRequest = { source, model, stream };
+    if (trace && trace.expectingRequest) {
+        trace.expectingRequest = false;
+        trace.request = { target, source, model, stream, hasOurTool };
+        log(`#${trace.id} request: source=${source}, model=${model}, ${stream ? 'streaming' : 'non-streaming'}, tools=[${toolNames.join(', ')}]`);
+    } else {
+        log(`background request (not a chat reply): source=${source}, model=${model}, tools=[${toolNames.join(', ')}]`);
+    }
 }
 
 function onGenerationStarted(type, _options, dryRun) {
@@ -1075,6 +1376,8 @@ function onGenerationStarted(type, _options, dryRun) {
     }
     resetDelivery();
     startPreview();
+    newTrace(type);
+    log(`#${trace.id} generation started: ${type}`);
     if (type === 'swipe') {
         // The swiped message already exists and is the target.
         const chat = getCtx().chat;
@@ -1089,10 +1392,14 @@ async function onMessageReceived(messageId) {
         rememberTarget(messageId);
     }
     await tryDeliver();
+    scheduleSummary();
 }
 
 function onGenerationStopped() {
     delivery.stopped = true;
+    if (trace && !trace.summarized) {
+        log(`#${trace.id} stopped by the user`);
+    }
 }
 
 async function onGenerationEnded() {
@@ -1101,6 +1408,7 @@ async function onGenerationEnded() {
     if (delivery.targetId !== null) {
         await tryDeliver();
     }
+    scheduleSummary();
 }
 
 const UI_TEXT = {
@@ -1114,7 +1422,9 @@ const UI_TEXT = {
         streamPreview: 'Show the reply while streaming',
         debug: 'Debug logging (never logs message bodies)',
         note: 'Requires function calling enabled and Prompt Post-Processing set to None. With Gemini, keep streaming on: a failed (malformed) call can only be salvaged while streaming.',
-        logTitle: 'Debug log (newest at the bottom; states and lengths only)',
+        logTitle: 'Debug log (newest at the bottom). No message text and no preset values are recorded.',
+        logFilterAll: 'Everything',
+        logFilterImportant: 'Summaries and problems only',
         logCopy: 'Copy',
         logClear: 'Clear',
         logCopied: 'Debug log copied',
@@ -1129,7 +1439,9 @@ const UI_TEXT = {
         streamPreview: 'ストリーミング中に本文を表示する',
         debug: 'デバッグログ（本文は記録しません）',
         note: 'Function callingを有効にし、Prompt Post-ProcessingをNoneにしてください。Geminiではストリーミングを有効にしてください。失敗した（不正な形式の）呼び出しから救済できるのはストリーミング時だけです。',
-        logTitle: 'デバッグログ（下が新しい。状態と文字数だけで、本文は含みません）',
+        logTitle: 'デバッグログ（下が新しい）。本文とプリセットの値は記録しません。',
+        logFilterAll: 'すべて表示',
+        logFilterImportant: '要約と問題だけ表示',
         logCopy: 'コピー',
         logClear: 'クリア',
         logCopied: 'デバッグログをコピーしました',
@@ -1165,6 +1477,10 @@ function addSettingsUi() {
                 </select>${checkbox('salvage', text.salvage)}${checkbox('streamPreview', text.streamPreview)}${checkbox('debug', text.debug)}
                 <div id="tool_delivery_log_panel" class="tool-delivery-log-panel"${settings.debug || logEntries.length ? '' : ' style="display: none;"'}>
                     <small>${text.logTitle}</small>
+                    <select id="tool_delivery_log_filter" class="text_pole">
+                        <option value="all">${text.logFilterAll}</option>
+                        <option value="important">${text.logFilterImportant}</option>
+                    </select>
                     <textarea id="tool_delivery_log" class="text_pole tool-delivery-log" rows="10" readonly spellcheck="false"></textarea>
                     <div class="tool-delivery-log-buttons">
                         <div id="tool_delivery_log_copy" class="menu_button">${text.logCopy}</div>
@@ -1183,12 +1499,20 @@ function addSettingsUi() {
             getCtx().saveSettingsDebounced();
             if (key === 'debug') {
                 $('#tool_delivery_log_panel').toggle(settings.debug || logEntries.length > 0);
-                log('debug log on');
+                if (settings.debug) {
+                    for (const line of getEnvironmentLines()) {
+                        log(line);
+                    }
+                }
             }
         });
     }
     $('#tool_delivery_log_copy').on('click', () => { copyLog(); });
     $('#tool_delivery_log_clear').on('click', clearLog);
+    $('#tool_delivery_log_filter').on('change', function () {
+        logFilter = String($(this).val());
+        renderLogBox();
+    });
     renderLogBox();
     $('#tool_delivery_force_mode').on('change', function () {
         settings.forceMode = String($(this).val());
@@ -1231,9 +1555,13 @@ jQuery(async () => {
         // A capture from the previous chat must never be written into, or
         // added to, the chat that is opened now.
         ctx.eventSource.on(eventTypes.CHAT_CHANGED, () => {
+            flushSummary();
             stopPreview();
             resetDelivery();
+            log('chat changed: state reset');
         });
     }
-    log('initialized');
+    for (const line of getEnvironmentLines()) {
+        log(line);
+    }
 });

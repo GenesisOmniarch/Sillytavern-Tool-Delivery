@@ -245,7 +245,7 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
 
     async function importModule(modulePath) {
         if (!stModules) throw new Error(`cannot load ${modulePath}`);
-        if (modulePath.endsWith('/script.js')) return { cleanUpMessage };
+        if (modulePath.endsWith('/script.js')) return { cleanUpMessage, CLIENT_VERSION: 'SillyTavern:1.19.0:Cohee#1207' };
         if (modulePath.endsWith('/power-user.js')) return { generatedTextFiltered, power_user };
         throw new Error(`unknown module ${modulePath}`);
     }
@@ -316,7 +316,8 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
     const code = fs.readFileSync(indexPath, 'utf8');
     const readyCallbacks = [];
     // Settings saved by an earlier version of the extension.
-    if (savedSettings) extensionSettings.tool_delivery = { ...savedSettings };
+    // Settings are loaded before extensions start, as in SillyTavern.
+    if (savedSettings || Object.keys(settings).length) extensionSettings.tool_delivery = { ...(savedSettings ?? {}), ...settings };
     const jqStub = () => ({ append() {}, on() {}, prop() {}, val() {} });
     const factory = new Function('SillyTavern', 'jQuery', '$', '__toolDeliveryImport', `${code}
 return {
@@ -324,18 +325,22 @@ return {
     parseDeliveryArgs: typeof parseDeliveryArgs === 'function' ? parseDeliveryArgs : undefined,
     parseMalformedCall: typeof parseMalformedCall === 'function' ? parseMalformedCall : undefined,
     getPreviewText: typeof preview === 'object' ? () => preview.text : undefined,
-    getLogEntries: typeof logEntries === 'object' ? () => logEntries.slice() : undefined,
+    getLogEntries: typeof logEntries === 'object' ? () => logEntries.map(e => e.line) : undefined,
+    getLogLevels: typeof logEntries === 'object' ? () => logEntries.map(e => e.level) : undefined,
+    flushSummary: typeof flushSummary === 'function' ? flushSummary : undefined,
+    getEnvironmentLines: typeof getEnvironmentLines === 'function' ? getEnvironmentLines : undefined,
+    EXTENSION_VERSION: typeof EXTENSION_VERSION === 'string' ? EXTENSION_VERSION : undefined,
 };`);
     const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub, importModule);
     Object.assign(extensionSettings.tool_delivery ?? {}, settings);
     for (const fn of readyCallbacks) await fn();
     Object.assign(extensionSettings.tool_delivery, settings);
 
-    async function startRequest(type) {
+    async function startRequest(type, stream) {
         await eventSource.emit(EVENTS.GENERATION_STARTED, type, {}, false);
         stopButtonVisible = true;
         const tools = ['quiet', 'impersonate', 'continue'].includes(type) ? [] : ToolManager.getRequestTools();
-        const generateData = { chat_completion_source: 'openai', model: 'gpt-test', ...request, messages: [] };
+        const generateData = { chat_completion_source: 'openai', model: 'gpt-test', stream, ...request, messages: [] };
         if (tools.length) {
             generateData.tools = tools;
             generateData.tool_choice = 'auto';
@@ -361,7 +366,7 @@ return {
     // STREAM_ERROR makes the reader throw (connection cut).
     // `chunkDelayMs` waits between chunks, like a real stream.
     async function generateStreaming(type, chunks, { stopAfter = false, chunkDelayMs = 0 } = {}) {
-        await startRequest(type);
+        await startRequest(type, true);
         // onStartStreaming -> saveReply(fromStreaming) with '...'
         if (type === 'swipe') {
             const last = chat[chat.length - 1];
@@ -413,7 +418,7 @@ return {
 
     // Non-streaming Chat Completion generation with a full response object.
     async function generateNonStreaming(type, data) {
-        await startRequest(type);
+        await startRequest(type, false);
         if (type === 'swipe') {
             const last = chat[chat.length - 1];
             last.swipes.push('');
