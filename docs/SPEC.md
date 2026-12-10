@@ -1,4 +1,4 @@
-# Sillytavern-tool-delivery-extension 仕様
+# Tool Delivery 仕様
 
 ## 1. 方式の要点
 
@@ -68,7 +68,7 @@
 
 ## 9. 切り戻し
 
-拡張の「Enable tool delivery」をOFFにすれば、toolを登録せず何も変換しない状態に戻る。
+拡張の「Enable Tool Delivery」をOFFにすれば、toolを登録せず何も変換しない状態に戻る。
 
 ## 10. 拡張の捕捉点（SillyTavern 1.19.0 / 1.19.1で確認）
 

@@ -1,16 +1,18 @@
-# Sillytavern-tool-delivery-extension
+# Tool Delivery
 
 モデルに返答全文を `write_reply` 関数の `text` 引数へ書かせ、拡張がその引数を通常のメッセージ本文へ戻す方式のSillyTavern拡張です。履歴にはfunction callを残さず、変換後のテキストだけを残します。モデルがtoolを使わず通常テキストで書いた場合は、そのまま素通しします。
 
 ## インストール
 
-リポジトリ: [Sillytavern-tool-delivery-extension](https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension)
+リポジトリ: [Sillytavern-Tool-Delivery](https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery)
 
 SillyTavernの Extensions → Install extension で、次のURLを入力してください（右上のボタンでコピーできます）。
 
 ```text
-https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
+https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery
 ```
+
+旧名 `Sillytavern-tool-delivery-extension` で入れている場合も、そのまま更新できます（GitHubが旧URLを新しい名前へ転送します）。設定も引き継がれます。
 
 ## 前提設定
 
@@ -24,7 +26,7 @@ https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
 
 設定画面の表示言語は、SillyTavernの言語設定が日本語なら日本語になります。
 
-- tool納品を有効にする（Enable tool delivery）: 拡張の有効/無効
+- Tool Deliveryを有効にする（Enable Tool Delivery）: 拡張の有効/無効
 - 呼び出しの強制（Forced call mode）: `write_replyを強制`（関数名指定）/ `いずれかのtoolを強制`（required、既定）/ `自動`（強制しない）
   - Geminiでは、required は `functionCallingConfig: { mode: ANY }` に、関数名指定は `functionCallingConfig: { mode: ANY, allowedFunctionNames: [write_reply] }` に変換されます
   - Claude（接続先がClaude）では、どちらの強制モードでも `any` を送ります（SillyTavernのClaude経路は関数名指定を渡せないため）。拡張思考が有効になるリクエストでは、Anthropicが強制を受け付けないので強制しません

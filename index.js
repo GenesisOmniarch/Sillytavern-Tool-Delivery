@@ -1,4 +1,4 @@
-// Sillytavern-tool-delivery-extension
+// Tool Delivery (Sillytavern-Tool-Delivery)
 // The model writes its whole reply into the `text` argument of the
 // `write_reply` function call. This extension captures that argument and
 // puts it back into the chat as ordinary message text, so history never
@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.4.1';
+const EXTENSION_VERSION = '0.4.2';
 
 const defaultSettings = {
     enabled: true,
@@ -212,7 +212,7 @@ function clearLog() {
 function getEnvironmentLines() {
     const settings = getSettings();
     const lines = [
-        `Sillytavern-tool-delivery-extension ${EXTENSION_VERSION}`,
+        `Tool Delivery ${EXTENSION_VERSION}`,
         `SillyTavern ${getClientVersion() ?? 'unknown'}`,
         `settings: enabled=${settings.enabled}, mode=${settings.forceMode}, salvage=${settings.salvage}, preview=${settings.streamPreview}, debug=${settings.debug}`,
         `ToolManager hooks: ${installedHooks.length ? installedHooks.join(', ') : 'none (fallback: tool action)'}`,
@@ -1845,7 +1845,7 @@ function exposePublicApi() {
 
 const UI_TEXT = {
     en: {
-        enabled: 'Enable tool delivery',
+        enabled: 'Enable Tool Delivery',
         forceMode: 'Forced call mode',
         forceFunction: 'Force write_reply',
         forceRequired: 'Force any tool',
@@ -1862,7 +1862,7 @@ const UI_TEXT = {
         logCopied: 'Debug log copied',
     },
     ja: {
-        enabled: 'tool納品を有効にする',
+        enabled: 'Tool Deliveryを有効にする',
         forceMode: '呼び出しの強制',
         forceFunction: 'write_replyを強制',
         forceRequired: 'いずれかのtoolを強制',
@@ -1897,7 +1897,7 @@ function addSettingsUi() {
     <div class="tool-delivery-settings">
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Sillytavern-tool-delivery-extension</b>
+                <b>Tool Delivery</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">${checkbox('enabled', text.enabled)}

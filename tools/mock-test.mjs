@@ -612,7 +612,7 @@ await test('debug log / request, decisions and summary, without bodies or preset
     st.internals.flushSummary();
     const entries = st.internals.getLogEntries();
     const joined = entries.join('\n');
-    assert.match(joined, /Sillytavern-tool-delivery-extension \d+\.\d+\.\d+/, 'startup: extension version');
+    assert.match(joined, /Tool Delivery \d+\.\d+\.\d+/, 'startup: extension version');
     assert.match(joined, /SillyTavern 1\.19\.0/, 'startup: SillyTavern version');
     assert.match(joined, /ToolManager hooks: parseToolCalls, hasToolCalls, invokeFunctionTools/);
     assert.match(joined, /#1 generation started: normal/);
