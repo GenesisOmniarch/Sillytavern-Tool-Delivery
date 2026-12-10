@@ -12,6 +12,8 @@ import assert from 'node:assert/strict';
 import {
     createSillyTavern, STREAM_ERROR, toolArgs, toolCallStream, contentStream,
     toolCallResponse, contentResponse, mixedToolCallStream, mixedToolCallResponse,
+    geminiToolCallStream, geminiMalformedStream, geminiTextStream, geminiToolCallResponse,
+    geminiEmptyCandidateResponse, claudeToolCallStream, claudeToolCallResponse, cohereToolCallResponse,
 } from './st-sim.mjs';
 
 const USER_TEXT = 'ユーザーの発言です。';
@@ -300,6 +302,272 @@ await test('streaming / listeners registered before the extension see the delive
     await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)));
     await st.settle();
     assert.deepEqual(seen, [REPLY]);
+});
+
+// ---- Reply clean-up ("AI Output" regex, trimming) ----------------------------
+
+const REGEX = [[/【AI】/g, '']];
+const RAW_WITH_NOISE = `  【AI】${REPLY}  \n`;
+
+await test('streaming / delivered text goes through cleanUpMessage (regex + trim)', async () => {
+    const st = await freshChat({ regexScripts: REGEX });
+    await st.generateStreaming('normal', toolCallStream(toolArgs(RAW_WITH_NOISE)));
+    await st.settle();
+    assert.equal(st.chat[1].mes, REPLY);
+    assert.equal(st.chat[1].swipes[st.chat[1].swipe_id], REPLY);
+});
+
+await test('non-streaming / delivered text goes through cleanUpMessage (regex + trim)', async () => {
+    const st = await freshChat({ regexScripts: REGEX });
+    await st.generateNonStreaming('normal', toolCallResponse(toolArgs(RAW_WITH_NOISE)));
+    await st.settle();
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+await test('streaming / reply added as a new message is cleaned up too', async () => {
+    const st = await freshChat({ regexScripts: REGEX, settings: { forceMode: 'required' } });
+    st.registerTool({ name: 'roll_dice', description: 'Roll', parameters: { type: 'object', properties: {} }, action: async () => '4' });
+    await st.generateStreaming('normal', mixedToolCallStream(toolArgs(RAW_WITH_NOISE)));
+    await st.settle();
+    assert.deepEqual(st.chat.map(m => m.mes), [USER_TEXT, REPLY]);
+});
+
+await test('clean-up unavailable: text is written as captured', async () => {
+    const st = await freshChat({ stModules: false });
+    await st.generateStreaming('normal', toolCallStream(toolArgs(RAW_WITH_NOISE)));
+    await st.settle();
+    assert.equal(st.chat[1].mes, RAW_WITH_NOISE);
+});
+
+// ---- Gemini --------------------------------------------------------------------
+
+const GEMINI = { chat_completion_source: 'makersuite', model: 'gemini-2.5-pro' };
+
+async function geminiChat(options = {}) {
+    return freshChat({ ...options, request: { ...GEMINI, ...(options.request ?? {}) } });
+}
+
+await test('gemini streaming / function call delivered', async () => {
+    const st = await geminiChat();
+    await st.generateStreaming('normal', geminiToolCallStream(REPLY));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assertUserIntact(st);
+    assert.equal(st.chat[1].mes, REPLY);
+    assert.equal(st.stats.deletes, 0);
+    assert.deepEqual(st.lastRequest.tool_choice, NAMED);
+});
+
+await test('gemini streaming / function call after some plain text replaces it', async () => {
+    const st = await geminiChat();
+    await st.generateStreaming('normal', geminiToolCallStream(REPLY, { leadingText: '前置き' }));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+await test('gemini streaming / plain text passes through', async () => {
+    const st = await geminiChat();
+    await st.generateStreaming('normal', geminiTextStream(REPLY));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+await test('gemini streaming / swipe', async () => {
+    const st = await geminiChat();
+    st.addCharMessage('最初の返答');
+    await st.generateStreaming('swipe', geminiToolCallStream(REPLY));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+    assert.equal(st.chat[1].swipes[0], '最初の返答');
+    assert.equal(st.chat[1].swipes[st.chat[1].swipe_id], REPLY);
+});
+
+await test('gemini streaming / write_reply plus another tool keeps the reply', async () => {
+    const st = await geminiChat({ settings: { forceMode: 'required' } });
+    st.registerTool({ name: 'roll_dice', description: 'Roll', parameters: { type: 'object', properties: {} }, action: async () => '4' });
+    const chunks = geminiToolCallStream(REPLY);
+    chunks[0].candidates[0].content.parts.push({ functionCall: { name: 'roll_dice', args: { sides: 6 } } });
+    await st.generateStreaming('normal', chunks);
+    await st.settle();
+    assert.equal(st.stats.toolLoopRegenerations, 1);
+    assert.deepEqual(st.chat.map(m => m.mes), [USER_TEXT, REPLY]);
+});
+
+for (const [label, finishMessage, expected] of [
+    ['python call, double quotes', `Malformed function call: print(default_api.write_reply(text=${JSON.stringify(REPLY)}))`, REPLY],
+    ['python call, single quotes', "Malformed function call: print(default_api.write_reply(text='「こんにちは」\\nと\\'彼女\\'は言った。'))", "「こんにちは」\nと'彼女'は言った。"],
+    ['python call, triple quotes', 'Malformed function call: print(default_api.write_reply(text="""一行目\n二行目"""))', '一行目\n二行目'],
+    ['ctrl46 delimiters', 'Malformed function call: call:default_api:write_reply{text:<ctrl46>区切り記号の本文<ctrl46>}', '区切り記号の本文'],
+    ['cut off inside the text', 'Malformed function call: print(default_api.write_reply(text="途中で切れた本文', '途中で切れた本文'],
+]) {
+    await test(`gemini streaming / malformed call salvaged: ${label}`, async () => {
+        const st = await geminiChat();
+        await st.generateStreaming('normal', geminiMalformedStream(finishMessage));
+        await st.settle();
+        assertCleanHistory(st, 2);
+        assertUserIntact(st);
+        assert.equal(st.chat[1].mes, expected);
+    });
+}
+
+await test('gemini streaming / malformed call of another tool is ignored', async () => {
+    const st = await geminiChat();
+    await st.generateStreaming('normal', geminiMalformedStream('Malformed function call: print(default_api.roll_dice(text="x"))'));
+    await st.settle();
+    assert.equal(st.chat[1].mes, '');
+});
+
+await test('gemini streaming / malformed call ignored with salvage off', async () => {
+    const st = await geminiChat({ settings: { salvage: false } });
+    await st.generateStreaming('normal', geminiMalformedStream(`Malformed function call: print(default_api.write_reply(text="${'本文'}"))`));
+    await st.settle();
+    assert.equal(st.chat[1].mes, '');
+});
+
+await test('gemini non-streaming / function call delivered', async () => {
+    const st = await geminiChat();
+    await st.generateNonStreaming('normal', geminiToolCallResponse(REPLY));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assertUserIntact(st);
+    assert.equal(st.chat[1].mes, REPLY);
+    assert.equal(st.stats.deletes, 0);
+});
+
+await test('gemini non-streaming / empty candidate error leaves the chat alone', async () => {
+    const st = await geminiChat();
+    await st.generateNonStreaming('normal', geminiEmptyCandidateResponse());
+    await st.settle();
+    assert.deepEqual(st.chat.map(m => m.mes), [USER_TEXT]);
+});
+
+await test('gemini / vertexai source forces the named function too', async () => {
+    const st = await freshChat({ request: { chat_completion_source: 'vertexai', model: 'gemini-2.5-pro' } });
+    await st.generateNonStreaming('normal', geminiToolCallResponse(REPLY));
+    await st.settle();
+    assert.deepEqual(st.lastRequest.tool_choice, NAMED);
+});
+
+await test('salvage / parseMalformedCall unit cases', async () => {
+    const st = await createSillyTavern();
+    const parse = st.internals.parseMalformedCall;
+    assert.equal(typeof parse, 'function');
+    const cases = [
+        ['print(default_api.write_reply(text="a\\tb\\u3042\\x41"))', 'a\tbあA', true],
+        ['print(default_api.write_reply(text="バックスラッシュで切断\\', 'バックスラッシュで切断', false],
+        ['print(default_api.write_reply(text="\\u30', '', false],
+        ['write_reply({"text": "JSON形式\\/本文"})', 'JSON形式/本文', true],
+        ['print(default_api.write_reply(note="text=偽物", text="本物"))', null, null],
+        ['call:default_api:write_reply{text:<ctrl46>途中', '途中', false],
+    ];
+    for (const [message, text, complete] of cases) {
+        const result = parse(message, 'write_reply');
+        if (text === null) continue; // ambiguous inputs: only must not throw
+        assert.ok(result, `should parse: ${message}`);
+        assert.equal(result.text, text, `text for ${message}`);
+        assert.equal(result.complete, complete, `complete flag for ${message}`);
+    }
+    for (const message of ['', 'Malformed function call: print(1)', 'print(default_api.write_reply(other="x"))', null]) {
+        assert.equal(parse(message, 'write_reply'), null, `should yield nothing: ${message}`);
+    }
+});
+
+// ---- Claude streaming, Cohere ----------------------------------------------------
+
+await test('claude streaming / tool_use delivered', async () => {
+    const st = await freshChat({ request: { chat_completion_source: 'claude', model: 'claude-3-5-sonnet-20241022' } });
+    await st.generateStreaming('normal', claudeToolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+await test('claude streaming / cut off input salvaged', async () => {
+    const st = await freshChat({ request: { chat_completion_source: 'claude', model: 'claude-3-5-sonnet-20241022' } });
+    await st.generateStreaming('normal', [...claudeToolCallStream(toolArgs(REPLY).slice(0, 40), { stop: false }), STREAM_ERROR]);
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.ok(st.chat[1].mes.length > 0 && REPLY.startsWith(st.chat[1].mes), JSON.stringify(st.chat[1].mes));
+});
+
+await test('claude non-streaming / tool_use delivered', async () => {
+    const st = await freshChat({ request: { chat_completion_source: 'claude', model: 'claude-3-5-sonnet-20241022' } });
+    await st.generateNonStreaming('normal', claudeToolCallResponse(REPLY));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+    assert.equal(st.stats.deletes, 0);
+});
+
+await test('cohere non-streaming / tool call delivered into the reply message', async () => {
+    const st = await freshChat({ request: { chat_completion_source: 'cohere' } });
+    await st.generateNonStreaming('normal', cohereToolCallResponse(toolArgs(REPLY)));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+    assert.equal(st.stats.deletes, 0, 'captured before SillyTavern deletes the message');
+});
+
+// ---- Streaming preview ---------------------------------------------------------------
+
+await test('streaming preview / reply so far is shown while arguments stream in', async () => {
+    const st = await freshChat();
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)), { chunkDelayMs: 30 });
+    await st.settle();
+    const shown = st.internals.getPreviewText();
+    assert.ok(typeof shown === 'string' && shown.length > 0, 'a preview was computed');
+    assert.ok(REPLY.startsWith(shown), `preview is a prefix of the reply: ${JSON.stringify(shown)}`);
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+await test('streaming preview / off when disabled', async () => {
+    const st = await freshChat({ settings: { streamPreview: false } });
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)), { chunkDelayMs: 30 });
+    await st.settle();
+    assert.equal(st.internals.getPreviewText(), null);
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+// ---- Auto-swipe ----------------------------------------------------------------------
+
+await test('auto-swipe / short delivered reply is swiped like SillyTavern would', async () => {
+    const st = await freshChat({ powerUser: { auto_swipe: true, auto_swipe_minimum_length: 1000 } });
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    await st.settle();
+    assert.equal(st.swipeCalls.length, 1);
+    assert.deepEqual(st.swipeCalls[0].slice(1), ['right', { source: 'auto_swipe', repeated: true, forceMesId: 1 }]);
+});
+
+await test('auto-swipe / long enough reply is kept', async () => {
+    const st = await freshChat({ powerUser: { auto_swipe: true, auto_swipe_minimum_length: 5 } });
+    await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
+    await st.settle();
+    await st.settle();
+    assert.equal(st.swipeCalls.length, 0);
+});
+
+await test('auto-swipe / not after the user pressed Stop', async () => {
+    const st = await freshChat({ powerUser: { auto_swipe: true, auto_swipe_minimum_length: 1000 } });
+    await st.generateStreamingStopped('normal', toolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    await st.settle();
+    assert.equal(st.chat[1].mes, REPLY, 'stopped stream is still delivered');
+    assert.equal(st.swipeCalls.length, 0);
+});
+
+// ---- Settings ------------------------------------------------------------------------
+
+await test('settings / options added later are filled in for saved settings', async () => {
+    const st = await freshChat({ savedSettings: { enabled: true, toolName: 'write_reply', forceMode: 'required', debug: false } });
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)), { chunkDelayMs: 30 });
+    await st.settle();
+    assert.equal(st.lastRequest.tool_choice, 'required', 'saved choice kept');
+    assert.ok(st.internals.getPreviewText(), 'streamPreview default applied');
+    assert.equal(st.chat[1].mes, REPLY);
 });
 
 // ---- Report --------------------------------------------------------------

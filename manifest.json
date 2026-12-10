@@ -3,10 +3,11 @@
     "loading_order": 100,
     "requires": [],
     "optional": [],
+    "minimum_client_version": "1.19.1",
     "js": "index.js",
     "css": "style.css",
     "author": "GenesisOmniarch",
-    "version": "0.1.1",
+    "version": "0.2.0",
     "homePage": "https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension",
     "auto_update": true
 }

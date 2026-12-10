@@ -14,6 +14,17 @@
 //   response is checked for tool calls. We strip our call from `data` there.
 // Because SillyTavern never sees our call, it never deletes the (empty)
 // reply message, and we write the captured text into that message.
+//
+// The written text goes through SillyTavern's own reply clean-up
+// (cleanUpMessage: "AI Output" regex scripts, trimming, ...), exactly like a
+// reply the model wrote as plain text.
+//
+// Gemini sends function call arguments as a finished object, never as a
+// growing string, so a reply cut off inside the call cannot be salvaged from
+// the arguments. When Gemini fails to produce a well-formed call (finish
+// reason MALFORMED_FUNCTION_CALL, common with long string arguments), its
+// finishMessage carries the call it tried to write; the reply is salvaged
+// from there instead.
 
 const EXTENSION_NAME = 'tool_delivery';
 
@@ -24,6 +35,9 @@ const defaultSettings = {
     // 'auto' = let the model decide (no forcing).
     forceMode: 'function',
     salvage: true,
+    // Show the reply while it streams in (arguments that arrive as a
+    // growing string only; Gemini sends them whole).
+    streamPreview: true,
     debug: false,
 };
 
@@ -39,6 +53,9 @@ const delivery = {
     targetId: null,
     targetRef: null,
     targetLocked: false,
+    // The user pressed Stop: SillyTavern skips its auto-swipe then, and so
+    // do we.
+    stopped: false,
 };
 
 // Real toolCalls array (owned by SillyTavern) -> shadow array (ours).
@@ -54,6 +71,16 @@ function getSettings() {
         ctx.extensionSettings[EXTENSION_NAME] = { ...defaultSettings };
     }
     return ctx.extensionSettings[EXTENSION_NAME];
+}
+
+// Fills in settings added after the user's settings were first saved.
+function fillMissingSettings() {
+    const settings = getSettings();
+    for (const [key, value] of Object.entries(defaultSettings)) {
+        if (!Object.hasOwn(settings, key) || settings[key] === undefined) {
+            settings[key] = value;
+        }
+    }
 }
 
 function log(...args) {
@@ -230,6 +257,96 @@ function parseDeliveryArgs(rawArgs, { allowSalvage = true } = {}) {
     return { text: found.value, complete: found.complete };
 }
 
+// Python escapes, plus JSON's \/ so that a JSON-style body
+// ({"text": "..."}) decodes the same way.
+const PYTHON_ESCAPES = { '\n': '', '\\': '\\', "'": "'", '"': '"', '/': '/', a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', 0: '\0' };
+
+// Decodes a Python-style string literal body starting at `start` (just
+// after the opening quote). `quote` is ", ', """ or '''. Stops at the
+// closing quote or at the end of input; an escape cut off at the end is
+// dropped.
+function readPythonString(src, start, quote) {
+    let out = '';
+    let i = start;
+    while (i < src.length) {
+        if (src.startsWith(quote, i)) {
+            return { value: out, end: i + quote.length, complete: true };
+        }
+        const ch = src[i];
+        if (ch !== '\\') {
+            out += ch;
+            i++;
+            continue;
+        }
+        if (i + 1 >= src.length) {
+            break;
+        }
+        const esc = src[i + 1];
+        if (esc in PYTHON_ESCAPES) {
+            out += PYTHON_ESCAPES[esc];
+            i += 2;
+            continue;
+        }
+        const hexLength = { x: 2, u: 4, U: 8 }[esc];
+        if (hexLength) {
+            const hex = src.slice(i + 2, i + 2 + hexLength);
+            if (hex.length < hexLength) {
+                break;
+            }
+            if (/^[0-9a-fA-F]+$/.test(hex)) {
+                out += String.fromCodePoint(parseInt(hex, 16));
+                i += 2 + hexLength;
+                continue;
+            }
+        }
+        // Unknown escape: Python keeps the backslash.
+        out += ch + esc;
+        i += 2;
+    }
+    if (/[\uD800-\uDBFF]$/.test(out)) {
+        out = out.slice(0, -1);
+    }
+    return { value: out, end: src.length, complete: false };
+}
+
+// Gemini's internal string delimiter, seen in finishMessage of some models.
+const GEMINI_STRING_DELIMITER = '<ctrl46>';
+
+// Extracts the text argument from the call text Gemini reports in
+// finishMessage with finish reason MALFORMED_FUNCTION_CALL, e.g.
+//   Malformed function call: print(default_api.write_reply(text="..."))
+//   Malformed function call: call:default_api:write_reply{text:<ctrl46>...<ctrl46>}
+// Returns { text, complete } or null when no text argument is found.
+function parseMalformedCall(message, toolName) {
+    if (typeof message !== 'string') {
+        return null;
+    }
+    const nameIndex = message.indexOf(toolName);
+    if (nameIndex < 0) {
+        return null;
+    }
+    const rest = message.slice(nameIndex + toolName.length);
+    const keyMatch = /(?:^|[\s({,])["']?text["']?\s*[:=]\s*/.exec(rest);
+    if (!keyMatch) {
+        return null;
+    }
+    const start = keyMatch.index + keyMatch[0].length;
+    for (const quote of ['"""', "'''", '"', "'"]) {
+        if (rest.startsWith(quote, start)) {
+            const str = readPythonString(rest, start + quote.length, quote);
+            return { text: str.value, complete: str.complete };
+        }
+    }
+    if (rest.startsWith(GEMINI_STRING_DELIMITER, start)) {
+        const bodyStart = start + GEMINI_STRING_DELIMITER.length;
+        const end = rest.indexOf(GEMINI_STRING_DELIMITER, bodyStart);
+        return end < 0
+            ? { text: rest.slice(bodyStart), complete: false }
+            : { text: rest.slice(bodyStart, end), complete: true };
+    }
+    return null;
+}
+
 // String-only convenience wrapper (salvage always on).
 function salvageText(rawArgs) {
     return parseDeliveryArgs(rawArgs)?.text ?? null;
@@ -241,6 +358,7 @@ function resetDelivery() {
     delivery.targetId = null;
     delivery.targetRef = null;
     delivery.targetLocked = false;
+    delivery.stopped = false;
 }
 
 function getCallName(call) {
@@ -274,23 +392,96 @@ function addSource(source) {
     }
 }
 
+// Reply text of one captured source: { text, complete } or null.
+function readSource(source, allowSalvage) {
+    if (source && Object.hasOwn(source, 'malformed')) {
+        // Gemini MALFORMED_FUNCTION_CALL: only used with salvage on.
+        return allowSalvage ? parseMalformedCall(source.malformed, getSettings().toolName) : null;
+    }
+    return parseDeliveryArgs(getRawArgs(source), { allowSalvage });
+}
+
 // Captured reply text, or null when nothing usable was captured.
-function getCapturedText() {
+// `quiet` suppresses logging (used for the streaming preview).
+function getCapturedText({ quiet = false } = {}) {
     const parts = [];
     const allowSalvage = getSettings().salvage !== false;
     for (const source of delivery.sources) {
-        const result = parseDeliveryArgs(getRawArgs(source), { allowSalvage });
+        const result = readSource(source, allowSalvage);
         if (result && result.text.length > 0) {
-            if (!result.complete) {
+            if (!quiet && !result.complete) {
                 log('arguments were truncated; salvaged length', result.text.length);
+            }
+            if (!quiet && Object.hasOwn(source, 'malformed')) {
+                log('text salvaged from a malformed Gemini function call; length', result.text.length);
             }
             parts.push(result.text);
         }
     }
-    if (delivery.sources.length > 1) {
+    if (!quiet && delivery.sources.length > 1) {
         log('multiple delivery calls captured:', delivery.sources.length);
     }
     return parts.length > 0 ? parts.join('\n\n') : null;
+}
+
+// ---- SillyTavern modules ----------------------------------------------------
+// Functions SillyTavern does not put on getContext(). Loaded once at start;
+// when a module cannot be loaded the matching step is skipped.
+const stModules = {
+    cleanUpMessage: null,
+    generatedTextFiltered: null,
+};
+
+// Third-party extensions are served from /scripts/extensions/third-party/<name>/.
+const ST_SCRIPT_PATH = '../../../../script.js';
+const ST_POWER_USER_PATH = '../../../power-user.js';
+
+// The mock test passes its own loader; SillyTavern loads this file as an ES
+// module, where import() resolves paths relative to this file.
+// eslint-disable-next-line no-undef
+const importModule = typeof __toolDeliveryImport === 'function' ? __toolDeliveryImport : path => import(path);
+
+async function loadStModules() {
+    try {
+        const script = await importModule(ST_SCRIPT_PATH);
+        if (typeof script?.cleanUpMessage === 'function') {
+            stModules.cleanUpMessage = script.cleanUpMessage;
+        }
+    } catch (error) {
+        log('script.js not loadable; replies are written without clean-up', error);
+    }
+    try {
+        const powerUser = await importModule(ST_POWER_USER_PATH);
+        if (typeof powerUser?.generatedTextFiltered === 'function') {
+            stModules.generatedTextFiltered = powerUser.generatedTextFiltered;
+        }
+    } catch (error) {
+        log('power-user.js not loadable; auto-swipe is not checked', error);
+    }
+    if (!stModules.cleanUpMessage) {
+        console.warn('[ToolDelivery] cleanUpMessage is not available: "AI Output" regex scripts and trimming are not applied to delivered replies.');
+    }
+}
+
+// Applies SillyTavern's reply clean-up, the same call Generate() makes for a
+// normal reply: stopping strings, "AI Output" regex scripts, name prefixes,
+// trailing spaces, sentence and whitespace trimming per the user's settings.
+// `final=false` keeps incomplete sentences (streaming preview).
+function postProcess(text, { final = true } = {}) {
+    if (!stModules.cleanUpMessage) {
+        return text;
+    }
+    try {
+        return stModules.cleanUpMessage({
+            getMessage: text,
+            isImpersonate: false,
+            isContinue: false,
+            displayIncompleteSentences: !final,
+        });
+    } catch (error) {
+        log('cleanUpMessage failed; writing the text as captured', error);
+        return text;
+    }
 }
 
 function rememberTarget(messageId) {
@@ -344,31 +535,144 @@ async function tryDeliver({ allowNew = false } = {}) {
     if (delivery.applied || delivery.sources.length === 0) {
         return false;
     }
-    const text = getCapturedText();
-    if (text === null) {
+    const captured = getCapturedText();
+    if (captured === null) {
         log('delivery call seen but no usable text argument');
         return false;
     }
+    const text = postProcess(captured);
     const chat = getCtx().chat;
     const message = delivery.targetId === null ? undefined : chat?.[delivery.targetId];
     const targetIsLive = !!message && message === delivery.targetRef;
 
     if (targetIsLive && !message.is_user && !message.is_system) {
         delivery.applied = true;
-        writeIntoMessage(delivery.targetId, message, text);
+        stopPreview();
+        const messageId = delivery.targetId;
+        writeIntoMessage(messageId, message, text);
         await saveChat();
+        scheduleAutoSwipe(messageId, message, text);
         return true;
     }
     if (targetIsLive || allowNew) {
         // Either the target is a user/system message (guard) or no
         // target can be expected any more.
         delivery.applied = true;
+        stopPreview();
         log(targetIsLive ? 'target is not a character message; adding a new one' : 'no live target; adding a new message');
         await appendNewMessage(text);
         await saveChat();
         return true;
     }
     return false;
+}
+
+// SillyTavern judges auto-swipe on the reply text it finalized, which is
+// empty for a delivered reply. Repeat the judgement on the delivered text,
+// after SillyTavern is done with the message, the way it would have.
+function scheduleAutoSwipe(messageId, message, text) {
+    const ctx = getCtx();
+    if (!ctx.powerUserSettings?.auto_swipe || !stModules.generatedTextFiltered || delivery.stopped) {
+        return;
+    }
+    let filtered = false;
+    try {
+        filtered = stModules.generatedTextFiltered(text);
+    } catch (error) {
+        log('auto-swipe check failed', error);
+    }
+    if (!filtered) {
+        return;
+    }
+    setTimeout(() => {
+        const chat = getCtx().chat;
+        // Only if the reply is still the last message and unchanged.
+        if (chat?.[messageId] !== message || chat.length - 1 !== messageId || message.mes !== text) {
+            return;
+        }
+        log('delivered reply matches the auto-swipe filter; swiping');
+        getCtx().swipe?.to?.(null, 'right', { source: 'auto_swipe', repeated: true, forceMesId: messageId });
+    }, 0);
+}
+
+// ---- Streaming preview --------------------------------------------------------
+// SillyTavern renders the (empty) streamed text on every tick. While our
+// arguments stream in, put the reply so far into the message instead, and
+// put it back whenever SillyTavern overwrites it. The message data is never
+// touched here; the final text is written on delivery.
+const PREVIEW_INTERVAL_MS = 100;
+const preview = {
+    active: false,
+    timer: null,
+    text: null,
+    element: null,
+    html: null,
+    observer: null,
+};
+
+function startPreview() {
+    stopPreview();
+    preview.active = getSettings().streamPreview !== false;
+}
+
+function stopPreview() {
+    preview.active = false;
+    if (preview.timer !== null) {
+        clearTimeout(preview.timer);
+        preview.timer = null;
+    }
+    preview.observer?.disconnect();
+    preview.observer = null;
+    preview.element = null;
+    preview.html = null;
+}
+
+function schedulePreview() {
+    if (!preview.active || preview.timer !== null || delivery.sources.length === 0) {
+        return;
+    }
+    preview.timer = setTimeout(renderPreview, PREVIEW_INTERVAL_MS);
+}
+
+function renderPreview() {
+    preview.timer = null;
+    if (!preview.active || delivery.applied) {
+        return;
+    }
+    const captured = getCapturedText({ quiet: true });
+    if (captured === null) {
+        return;
+    }
+    const text = postProcess(captured, { final: false });
+    preview.text = text;
+    if (typeof document === 'undefined') {
+        return;
+    }
+    const ctx = getCtx();
+    // The message being streamed is always the last one.
+    const messageId = (ctx.chat?.length ?? 0) - 1;
+    const message = ctx.chat?.[messageId];
+    if (!message || message.is_user || message.is_system || typeof ctx.messageFormatting !== 'function') {
+        return;
+    }
+    const element = document.querySelector(`#chat .mes[mesid="${messageId}"] .mes_text`);
+    if (!element) {
+        return;
+    }
+    element.innerHTML = ctx.messageFormatting(text, message.name, message.is_system, message.is_user, messageId);
+    // Compare with the browser's own serialization, not our input string.
+    preview.html = element.innerHTML;
+    if (preview.element !== element) {
+        preview.observer?.disconnect();
+        preview.element = element;
+        preview.observer = new MutationObserver(() => {
+            if (preview.active && preview.element && preview.element.innerHTML !== preview.html) {
+                preview.element.innerHTML = preview.html;
+                preview.html = preview.element.innerHTML;
+            }
+        });
+        preview.observer.observe(element, { childList: true, characterData: true, subtree: true });
+    }
 }
 
 // Rebuilds SillyTavern's toolCalls array from the shadow, without our call.
@@ -400,6 +704,22 @@ function syncVisibleCalls(realCalls, shadow) {
             realCalls[choiceIndex] = visible;
         }
     });
+}
+
+// Gemini streaming: a chunk finishing with MALFORMED_FUNCTION_CALL carries
+// the call the model tried to write in finishMessage. SillyTavern ignores it
+// (the reply ends up empty); keep it as a source to salvage the text from.
+function captureMalformedGeminiCall(parsed) {
+    const candidate = Array.isArray(parsed?.candidates) ? parsed.candidates[0] : null;
+    if (candidate?.finishReason !== 'MALFORMED_FUNCTION_CALL' || typeof candidate.finishMessage !== 'string') {
+        return;
+    }
+    if (!candidate.finishMessage.includes(getSettings().toolName)) {
+        log('malformed Gemini function call for another tool; ignored');
+        return;
+    }
+    log('Gemini reported a malformed function call; salvaging from finishMessage');
+    addSource({ malformed: candidate.finishMessage });
 }
 
 // Strips our call from non-streaming response data and captures its raw
@@ -435,6 +755,22 @@ function captureFromResponseData(data) {
             }
             return true;
         });
+    }
+
+    // Cohere: message.tool_calls (an array, or a single call)
+    if (data?.message && typeof data.message.tool_calls === 'object' && data.message.tool_calls !== null) {
+        const calls = Array.isArray(data.message.tool_calls) ? data.message.tool_calls : [data.message.tool_calls];
+        const remaining = calls.filter((call) => {
+            if (isDeliveryCall(call)) {
+                addSource(call);
+                captured = true;
+                return false;
+            }
+            return true;
+        });
+        if (remaining.length !== calls.length) {
+            data.message.tool_calls = remaining;
+        }
     }
 
     // Claude: content[] of type tool_use
@@ -482,6 +818,12 @@ function installToolManagerOverrides() {
                 toolCalls.length = 0;
                 shadow.forEach((calls, index) => { toolCalls[index] = calls; });
             }
+            try {
+                captureMalformedGeminiCall(parsed);
+            } catch (error) {
+                log('malformed call capture failed', error);
+            }
+            schedulePreview();
             return result;
         };
         override.__toolDelivery = true;
@@ -647,6 +989,7 @@ function onGenerationStarted(type, _options, dryRun) {
         return;
     }
     resetDelivery();
+    startPreview();
     if (type === 'swipe') {
         // The swiped message already exists and is the target.
         const chat = getCtx().chat;
@@ -655,11 +998,16 @@ function onGenerationStarted(type, _options, dryRun) {
 }
 
 async function onMessageReceived(messageId) {
+    stopPreview();
     if (!delivery.targetLocked) {
         delivery.targetLocked = true;
         rememberTarget(messageId);
     }
     await tryDeliver();
+}
+
+function onGenerationStopped() {
+    delivery.stopped = true;
 }
 
 async function onGenerationEnded() {
@@ -670,8 +1018,44 @@ async function onGenerationEnded() {
     }
 }
 
+const UI_TEXT = {
+    en: {
+        enabled: 'Enable tool delivery',
+        forceMode: 'Forced call mode',
+        forceFunction: 'Force write_reply',
+        forceRequired: 'Force any tool',
+        forceAuto: 'Auto (no forcing)',
+        salvage: 'Salvage cut-off replies',
+        streamPreview: 'Show the reply while streaming',
+        debug: 'Debug logging (never logs message bodies)',
+        note: 'Requires function calling enabled and Prompt Post-Processing set to None. With Gemini, keep streaming on: a failed (malformed) call can only be salvaged while streaming.',
+    },
+    ja: {
+        enabled: 'tool納品を有効にする',
+        forceMode: '呼び出しの強制',
+        forceFunction: 'write_replyを強制',
+        forceRequired: 'いずれかのtoolを強制',
+        forceAuto: '自動（強制しない）',
+        salvage: '途中で切れた返答を救済する',
+        streamPreview: 'ストリーミング中に本文を表示する',
+        debug: 'デバッグログ（本文は記録しません）',
+        note: 'Function callingを有効にし、Prompt Post-ProcessingをNoneにしてください。Geminiではストリーミングを有効にしてください。失敗した（不正な形式の）呼び出しから救済できるのはストリーミング時だけです。',
+    },
+};
+
+function getUiText() {
+    const locale = String(getCtx().getCurrentLocale?.() ?? '').toLowerCase();
+    return locale.startsWith('ja') ? UI_TEXT.ja : UI_TEXT.en;
+}
+
 function addSettingsUi() {
     const settings = getSettings();
+    const text = getUiText();
+    const checkbox = (key, label) => `
+                <label class="checkbox_label" for="tool_delivery_${key}">
+                    <input type="checkbox" id="tool_delivery_${key}" ${settings[key] ? 'checked' : ''}>
+                    <span>${label}</span>
+                </label>`;
     const html = `
     <div class="tool-delivery-settings">
         <div class="inline-drawer">
@@ -679,45 +1063,36 @@ function addSettingsUi() {
                 <b>Sillytavern-tool-delivery-extension</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
-            <div class="inline-drawer-content">
-                <label class="checkbox_label" for="tool_delivery_enabled">
-                    <input type="checkbox" id="tool_delivery_enabled" ${settings.enabled ? 'checked' : ''}>
-                    <span>Enable tool delivery</span>
-                </label>
-                <label for="tool_delivery_force_mode">Forced call mode</label>
+            <div class="inline-drawer-content">${checkbox('enabled', text.enabled)}
+                <label for="tool_delivery_force_mode">${text.forceMode}</label>
                 <select id="tool_delivery_force_mode" class="text_pole">
-                    <option value="function" ${settings.forceMode === 'function' ? 'selected' : ''}>Force write_reply</option>
-                    <option value="required" ${settings.forceMode === 'required' ? 'selected' : ''}>Force any tool</option>
-                    <option value="auto" ${settings.forceMode === 'auto' ? 'selected' : ''}>Auto (no forcing)</option>
-                </select>
-                <label class="checkbox_label" for="tool_delivery_debug">
-                    <input type="checkbox" id="tool_delivery_debug" ${settings.debug ? 'checked' : ''}>
-                    <span>Debug logging (never logs message bodies)</span>
-                </label>
-                <div class="tool-delivery-note">Requires function calling enabled and Prompt Post-Processing set to None.</div>
+                    <option value="function" ${settings.forceMode === 'function' ? 'selected' : ''}>${text.forceFunction}</option>
+                    <option value="required" ${settings.forceMode === 'required' ? 'selected' : ''}>${text.forceRequired}</option>
+                    <option value="auto" ${settings.forceMode === 'auto' ? 'selected' : ''}>${text.forceAuto}</option>
+                </select>${checkbox('salvage', text.salvage)}${checkbox('streamPreview', text.streamPreview)}${checkbox('debug', text.debug)}
+                <div class="tool-delivery-note">${text.note}</div>
             </div>
         </div>
     </div>`;
     $('#extensions_settings2').append(html);
 
-    $('#tool_delivery_enabled').on('change', function () {
-        settings.enabled = !!$(this).prop('checked');
-        getCtx().saveSettingsDebounced();
-    });
+    for (const key of ['enabled', 'salvage', 'streamPreview', 'debug']) {
+        $(`#tool_delivery_${key}`).on('change', function () {
+            settings[key] = !!$(this).prop('checked');
+            getCtx().saveSettingsDebounced();
+        });
+    }
     $('#tool_delivery_force_mode').on('change', function () {
         settings.forceMode = String($(this).val());
-        getCtx().saveSettingsDebounced();
-    });
-    $('#tool_delivery_debug').on('change', function () {
-        settings.debug = !!$(this).prop('checked');
         getCtx().saveSettingsDebounced();
     });
 }
 
 jQuery(async () => {
     const ctx = getCtx();
-    getSettings();
+    fillMissingSettings();
     addSettingsUi();
+    await loadStModules();
     registerDeliveryTool();
     installToolManagerOverrides();
 
@@ -741,10 +1116,16 @@ jQuery(async () => {
     if (eventTypes.GENERATION_ENDED) {
         ctx.eventSource.on(eventTypes.GENERATION_ENDED, onGenerationEnded);
     }
+    if (eventTypes.GENERATION_STOPPED) {
+        ctx.eventSource.on(eventTypes.GENERATION_STOPPED, onGenerationStopped);
+    }
     if (eventTypes.CHAT_CHANGED) {
         // A capture from the previous chat must never be written into, or
         // added to, the chat that is opened now.
-        ctx.eventSource.on(eventTypes.CHAT_CHANGED, resetDelivery);
+        ctx.eventSource.on(eventTypes.CHAT_CHANGED, () => {
+            stopPreview();
+            resetDelivery();
+        });
     }
     log('initialized');
 });

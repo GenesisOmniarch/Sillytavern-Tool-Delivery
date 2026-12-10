@@ -18,6 +18,7 @@ export const EVENTS = {
     MESSAGE_RECEIVED: 'message_received',
     CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
     CHAT_CHANGED: 'chat_id_changed',
+    GENERATION_STOPPED: 'generation_stopped',
 };
 
 export const STREAM_ERROR = Symbol('stream error');
@@ -51,6 +52,7 @@ function createToolManager() {
 
     function applyDelta(target, delta) {
         for (const key of Object.keys(delta)) {
+            if (key === '__proto__' || key === 'constructor') continue;
             const value = delta[key];
             if (value === null || value === undefined) {
                 if (!target[key]) target[key] = value;
@@ -63,7 +65,7 @@ function createToolManager() {
                     target[key] = value;
                 }
             } else if (typeof value === 'object' && !Array.isArray(value)) {
-                if (typeof target[key] !== 'object' || target[key] === null) target[key] = {};
+                if (typeof target[key] !== 'object' || target[key] === null || Array.isArray(target[key])) target[key] = {};
                 applyDelta(target[key], value);
             } else {
                 target[key] = value;
@@ -71,16 +73,33 @@ function createToolManager() {
         }
     }
 
+    const INPUT_DELTA_KEY = '__input_json_delta';
+
     function getToolCallsFromData(data) {
+        const isClaudeToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isClaudeToolCall) : c?.input && c?.name && c?.id;
+        const isGoogleToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isGoogleToolCall) : c?.name && c?.args;
+        const convertClaudeToolCall = c => ({ id: c.id, function: { name: c.name, arguments: c.input } });
+        const convertGoogleToolCall = c => ({ id: 'g', function: { name: c.name, arguments: c.args } });
         // Streaming: array of per-choice arrays, choice 0 only.
         if (Array.isArray(data) && data.length > 0 && Array.isArray(data[0])) {
-            return data[0].filter(Boolean);
+            if (isClaudeToolCall(data[0])) return data[0].filter(x => x).map(convertClaudeToolCall);
+            if (isGoogleToolCall(data[0])) return data[0].filter(x => x).map(convertGoogleToolCall);
+            return data[0];
+        }
+        if (Array.isArray(data?.responseContent?.parts)) {
+            return data.responseContent.parts.filter(p => p.functionCall).map(p => convertGoogleToolCall(p.functionCall));
         }
         if (Array.isArray(data?.choices)) {
             const choice = data.choices.find(c => c.index === 0);
             if (choice && typeof choice.message === 'object' && Array.isArray(choice.message.tool_calls)) {
                 return choice.message.tool_calls;
             }
+        }
+        if (Array.isArray(data?.content)) {
+            return data.content.filter(c => c.type === 'tool_use').map(convertClaudeToolCall);
+        }
+        if (typeof data?.message?.tool_calls === 'object' && data.message.tool_calls !== null) {
+            return Array.isArray(data.message.tool_calls) ? data.message.tool_calls : [data.message.tool_calls];
         }
         return undefined;
     }
@@ -112,6 +131,41 @@ function createToolManager() {
                     if (toolCalls[choice.index][index] === undefined) toolCalls[choice.index][index] = {};
                     applyDelta(toolCalls[choice.index][index], delta);
                 }
+            }
+            // Claude: tool_use block start, input_json_delta, block stop.
+            if (typeof parsed?.content_block === 'object' && parsed.content_block?.type === 'tool_use') {
+                const index = parsed?.index ?? 0;
+                if (!Array.isArray(toolCalls[0])) toolCalls[0] = [];
+                if (toolCalls[0][index] === undefined) toolCalls[0][index] = {};
+                applyDelta(toolCalls[0][index], parsed.content_block);
+            }
+            if (typeof parsed?.delta === 'object' && parsed.delta?.type === 'input_json_delta') {
+                const target = toolCalls[0]?.[parsed?.index ?? 0];
+                if (target) target[INPUT_DELTA_KEY] = (target[INPUT_DELTA_KEY] ?? '') + parsed.delta.partial_json;
+            }
+            if (parsed?.type === 'content_block_stop') {
+                const target = toolCalls[0]?.[parsed?.index ?? 0];
+                if (target?.[INPUT_DELTA_KEY]) {
+                    try {
+                        const input = JSON.parse(target[INPUT_DELTA_KEY]);
+                        delete target[INPUT_DELTA_KEY];
+                        applyDelta(target, { input });
+                    } catch {
+                        // left in place, as SillyTavern does
+                    }
+                }
+            }
+            // Gemini: each functionCall part becomes a new entry.
+            if (Array.isArray(parsed?.candidates)) {
+                parsed.candidates.forEach((candidate, choiceIndex) => {
+                    for (const part of candidate?.content?.parts ?? []) {
+                        if (!part.functionCall) continue;
+                        if (!Array.isArray(toolCalls[choiceIndex])) toolCalls[choiceIndex] = [];
+                        const target = {};
+                        toolCalls[choiceIndex][toolCalls[choiceIndex].length] = target;
+                        applyDelta(target, part.functionCall);
+                    }
+                });
             }
         }
 
@@ -159,13 +213,42 @@ function createToolManager() {
 // { chat_completion_source: 'claude', model: 'claude-...' }.
 // `beforeLoad(eventSource, EVENTS)` runs before the extension is loaded, to
 // register listeners the way earlier-loaded extensions would.
-export async function createSillyTavern({ exposeToolManager = true, settings = {}, request = {}, beforeLoad = null } = {}) {
+// `powerUser` sets SillyTavern's power user settings (auto_swipe, ...).
+// `regexScripts` are [find, replace] pairs the simulated cleanUpMessage
+// applies, standing in for "AI Output" regex scripts.
+// `stModules: false` makes SillyTavern's modules unloadable.
+export async function createSillyTavern({ exposeToolManager = true, settings = {}, request = {}, beforeLoad = null, powerUser = {}, regexScripts = [], stModules = true, savedSettings = null } = {}) {
     const eventSource = createEventSource();
     if (beforeLoad) beforeLoad(eventSource, EVENTS);
     const ToolManager = createToolManager();
     const chat = [];
     const extensionSettings = {};
-    const stats = { saves: 0, deletes: 0, toolLoopRegenerations: 0, toolErrors: 0, renders: 0 };
+    const stats = { saves: 0, deletes: 0, toolLoopRegenerations: 0, toolErrors: 0, renders: 0, cleanUps: 0 };
+    const power_user = { auto_swipe: false, auto_swipe_minimum_length: 0, trim_spaces: true, ...powerUser };
+    const swipeCalls = [];
+
+    // Simplified cleanUpMessage: regex scripts, then trimming.
+    function cleanUpMessage({ getMessage, displayIncompleteSentences = false }) {
+        stats.cleanUps++;
+        if (!getMessage) return '';
+        let text = getMessage;
+        for (const [find, replace] of regexScripts) text = text.replace(find, replace);
+        if (power_user.trim_spaces) text = text.trim();
+        if (!displayIncompleteSentences) text = text.replace(/[^\S\r\n]+$/gm, '');
+        return text;
+    }
+
+    function generatedTextFiltered(text) {
+        text = text.trim();
+        return text.length > 0 && !!power_user.auto_swipe_minimum_length && text.length < power_user.auto_swipe_minimum_length;
+    }
+
+    async function importModule(modulePath) {
+        if (!stModules) throw new Error(`cannot load ${modulePath}`);
+        if (modulePath.endsWith('/script.js')) return { cleanUpMessage };
+        if (modulePath.endsWith('/power-user.js')) return { generatedTextFiltered, power_user };
+        throw new Error(`unknown module ${modulePath}`);
+    }
     let stopButtonVisible = false;
     let lastRequest = null;
 
@@ -221,6 +304,10 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         saveReply,
         saveChat: async () => { stats.saves++; },
         saveSettingsDebounced: () => {},
+        powerUserSettings: power_user,
+        messageFormatting: text => text,
+        getCurrentLocale: () => 'en',
+        swipe: { to: (...args) => { swipeCalls.push(args); } },
     };
 
     // Load index.js the way SillyTavern would (globals + jQuery ready).
@@ -228,9 +315,17 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
     const indexPath = process.env.TOOL_DELIVERY_INDEX ?? path.join(here, '..', 'index.js');
     const code = fs.readFileSync(indexPath, 'utf8');
     const readyCallbacks = [];
+    // Settings saved by an earlier version of the extension.
+    if (savedSettings) extensionSettings.tool_delivery = { ...savedSettings };
     const jqStub = () => ({ append() {}, on() {}, prop() {}, val() {} });
-    const factory = new Function('SillyTavern', 'jQuery', '$', `${code}\nreturn { salvageText, parseDeliveryArgs: typeof parseDeliveryArgs === 'function' ? parseDeliveryArgs : undefined };`);
-    const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub);
+    const factory = new Function('SillyTavern', 'jQuery', '$', '__toolDeliveryImport', `${code}
+return {
+    salvageText,
+    parseDeliveryArgs: typeof parseDeliveryArgs === 'function' ? parseDeliveryArgs : undefined,
+    parseMalformedCall: typeof parseMalformedCall === 'function' ? parseMalformedCall : undefined,
+    getPreviewText: typeof preview === 'object' ? () => preview.text : undefined,
+};`);
+    const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub, importModule);
     Object.assign(extensionSettings.tool_delivery ?? {}, settings);
     for (const fn of readyCallbacks) await fn();
     Object.assign(extensionSettings.tool_delivery, settings);
@@ -263,7 +358,8 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
 
     // Streaming Chat Completion generation. `chunks` are parsed SSE objects;
     // STREAM_ERROR makes the reader throw (connection cut).
-    async function generateStreaming(type, chunks) {
+    // `chunkDelayMs` waits between chunks, like a real stream.
+    async function generateStreaming(type, chunks, { stopAfter = false, chunkDelayMs = 0 } = {}) {
         await startRequest(type);
         // onStartStreaming -> saveReply(fromStreaming) with '...'
         if (type === 'swipe') {
@@ -287,9 +383,13 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
                 await new Promise(r => setTimeout(r, 0));
                 return;
             }
-            text += chunk?.choices?.[0]?.delta?.content ?? '';
+            if (chunkDelayMs) await new Promise(r => setTimeout(r, chunkDelayMs));
+            text += streamingText(chunk);
             ToolManager.parseToolCalls(toolCalls, chunk);
             chat[messageId].mes = text; // onProgressStreaming
+        }
+        if (stopAfter) {
+            await eventSource.emit(EVENTS.GENERATION_STOPPED);
         }
 
         const finalize = async ({ unlockUI }) => {
@@ -318,7 +418,12 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
             last.swipes.push('');
             last.swipe_id = last.swipes.length - 1;
         }
-        const getMessage = data?.choices?.[0]?.message?.content ?? '';
+        if (data?.error) {
+            // SillyTavern shows the error and throws; nothing is saved.
+            hideStopButton();
+            return;
+        }
+        const getMessage = data?.choices?.[0]?.message?.content ?? data?.content?.filter?.(c => c.type === 'text').map(c => c.text).join('') ?? '';
         const saved = await saveReply({ type, getMessage });
         const shouldDelete = saved.type !== 'swipe' && ['', '...'].includes(getMessage);
         const stopped = await runToolStage(data, shouldDelete, null);
@@ -335,10 +440,19 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         chat.push({ name: 'Char', is_user: false, is_system: false, mes, extra: {}, swipe_id: 0, swipes: [mes] });
     }
 
+    // Stop button: SillyTavern aborts the stream, then finishes the reply
+    // with what it has.
+    async function generateStreamingStopped(type, chunks) {
+        await generateStreaming(type, chunks, { stopAfter: true });
+    }
+
     return {
         chat,
         stats,
+        swipeCalls,
+        powerUser: power_user,
         internals,
+        generateStreamingStopped,
         eventSource,
         registerTool: def => ToolManager.registerFunctionTool(def),
         changeChat: () => eventSource.emit(EVENTS.CHAT_CHANGED, 'other-chat'),
@@ -349,6 +463,16 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         generateNonStreaming,
         settle: () => new Promise(r => setTimeout(r, 0)),
     };
+}
+
+// Text a streaming chunk adds to the reply (OpenAI, Claude, Gemini shapes).
+function streamingText(chunk) {
+    if (typeof chunk?.choices?.[0]?.delta?.content === 'string') return chunk.choices[0].delta.content;
+    if (chunk?.delta?.type === 'text_delta') return chunk.delta.text ?? '';
+    if (Array.isArray(chunk?.candidates)) {
+        return (chunk.candidates[0]?.content?.parts ?? []).filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+    }
+    return '';
 }
 
 // --- Response builders -------------------------------------------------
@@ -420,4 +544,61 @@ export function mixedToolCallResponse(args, { otherName = 'roll_dice', otherArgs
     const data = toolCallResponse(args);
     data.choices[0].message.tool_calls.push({ id: 'call_2', type: 'function', function: { name: otherName, arguments: otherArgs } });
     return data;
+}
+
+// ---- Gemini (Google AI Studio / Vertex AI) ----------------------------------
+
+// Streaming chunks where write_reply arrives whole, as Gemini sends it.
+export function geminiToolCallStream(text, { name = 'write_reply', leadingText = null } = {}) {
+    const chunks = [];
+    if (leadingText) chunks.push({ candidates: [{ content: { role: 'model', parts: [{ text: leadingText }] } }] });
+    chunks.push({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name, args: { text } }, thoughtSignature: 'sig' }] } }] });
+    chunks.push({ candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP' }] });
+    return chunks;
+}
+
+// Streaming chunks of a failed call: Gemini ends with MALFORMED_FUNCTION_CALL
+// and reports the attempted call in finishMessage.
+export function geminiMalformedStream(finishMessage) {
+    return [{ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'MALFORMED_FUNCTION_CALL', finishMessage }] }];
+}
+
+export function geminiTextStream(text) {
+    return [
+        { candidates: [{ content: { role: 'model', parts: [{ text }] } }] },
+        { candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP' }] },
+    ];
+}
+
+// Non-streaming response as SillyTavern's server wraps it for the client.
+export function geminiToolCallResponse(text, { name = 'write_reply' } = {}) {
+    const responseContent = { role: 'model', parts: [{ functionCall: { name, args: { text } }, thoughtSignature: 'sig' }] };
+    return { choices: [{ message: { content: '' } }], responseContent };
+}
+
+// What the client receives when Gemini returned no text and no function call
+// (e.g. MALFORMED_FUNCTION_CALL): the server answers with an error.
+export function geminiEmptyCandidateResponse() {
+    return { error: { message: 'Google AI Studio Candidate text empty' } };
+}
+
+// ---- Claude -------------------------------------------------------------------
+
+export function claudeToolCallStream(args, { name = 'write_reply', size = 7, stop = true } = {}) {
+    const chunks = [{ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name, input: {} } }];
+    for (const part of pieces(args, size)) {
+        chunks.push({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: part } });
+    }
+    if (stop) chunks.push({ type: 'content_block_stop', index: 0 });
+    return chunks;
+}
+
+export function claudeToolCallResponse(text, { name = 'write_reply' } = {}) {
+    return { content: [{ type: 'tool_use', id: 'toolu_1', name, input: { text } }] };
+}
+
+// ---- Cohere -------------------------------------------------------------------
+
+export function cohereToolCallResponse(args, { name = 'write_reply' } = {}) {
+    return { message: { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function', function: { name, arguments: args } }] } };
 }

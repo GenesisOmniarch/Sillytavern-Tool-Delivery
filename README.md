@@ -14,35 +14,51 @@ https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
 
 ## 前提設定
 
+- SillyTavern 1.19.1 以降
 - AI Response Configuration → Enable function calling: ON
 - API Connections → Prompt Post-Processing: None
-- 接続先: function calling に対応した Chat Completion の接続先
+- 接続先: function calling に対応した Chat Completion の接続先（Google AI Studio / Vertex AI のGeminiを主な対象にしています）
+- Streaming: ON（Geminiでは特に推奨。理由は「Geminiでの動作」を参照）
 
 ## 設定項目
 
-- Enable tool delivery: 拡張の有効/無効
-- Forced call mode: `Force write_reply`（関数名指定）/ `Force any tool`（required）/ `Auto`（強制しない）。上流が関数名指定を受けない場合は required へ落としてください
+設定画面の表示言語は、SillyTavernの言語設定が日本語なら日本語になります。
+
+- tool納品を有効にする（Enable tool delivery）: 拡張の有効/無効
+- 呼び出しの強制（Forced call mode）: `write_replyを強制`（関数名指定）/ `いずれかのtoolを強制`（required）/ `自動`（強制しない）。上流が関数名指定を受けない場合は required へ落としてください
+  - Geminiでは、関数名指定は `functionCallingConfig: { mode: ANY, allowedFunctionNames: [write_reply] }` に変換されます
   - Claude（接続先がClaude）では、どちらの強制モードでも `any` を送ります（SillyTavernのClaude経路は関数名指定を渡せないため）。拡張思考が有効になるリクエストでは、Anthropicが強制を受け付けないので強制しません
-- Debug logging: コンソールへ状態だけを出します。本文はログに残しません
+- 途中で切れた返答を救済する（Salvage cut-off replies）: 引数が途中で切れた場合や、Geminiの呼び出しが失敗した場合に、取り出せた分の本文を書き戻します
+- ストリーミング中に本文を表示する（Show the reply while streaming）: 引数が少しずつ届く接続先で、生成中の本文を表示します
+- デバッグログ（Debug logging）: コンソールへ状態だけを出します。本文はログに残しません
 
 ## 仕組み
 
 1. ステルスtool `write_reply`（引数は `text` 文字列のみ）を登録します
 2. リクエスト確定時に `tool_choice` を設定して呼び出しを強制します（リクエストに `write_reply` が含まれる場合だけ）。値は接続先に合わせます（Claudeは `any`、思考ありのClaudeは強制なし）
 3. 納品callを、SillyTavernのtool処理より手前で捕捉して取り除きます（ストリーミングは `parseToolCalls`、非ストリーミングは `hasToolCalls` の段階）。SillyTavernは納品callを見ないので、空の返答メッセージの削除もtool結果の再生成ループも起きません
-4. 捕捉した `text` を、生成開始時またはMESSAGE_RECEIVEDで記録した返答メッセージへ書き戻します（`mes` と `swipes[swipe_id]` の両方）。書き込み先がユーザーの発言だった場合は上書きせず、新しいAIメッセージを追加します
-5. 引数JSONが途中で切れている場合は、切断位置までの本文を救済します（不完全なエスケープは推測せず捨てます）
-6. 同じ返答で他のtoolも呼ばれた場合は、SillyTavernがそれらのtoolを実行した直後に書き戻します。空の返答メッセージが削除されていれば新しいAIメッセージとして追加するので、tool結果を受けた再生成で本文が消えることはありません
-7. MESSAGE_RECEIVEDの最初のリスナーとして書き戻すので、ストリーミング時は翻訳・TTSなど他の拡張も書き戻し後の本文を受け取ります
+4. 捕捉した `text` に、SillyTavernが通常の返答に掛けるのと同じ後処理（`cleanUpMessage`）を掛けます。「AI Output」に適用されるRegex、停止文字列、名前の接頭辞の除去、前後空白の除去などが、通常の返答と同じように効きます
+5. 後処理したテキストを、生成開始時またはMESSAGE_RECEIVEDで記録した返答メッセージへ書き戻します（`mes` と `swipes[swipe_id]` の両方）。書き込み先がユーザーの発言だった場合は上書きせず、新しいAIメッセージを追加します
+6. 引数JSONが途中で切れている場合は、切断位置までの本文を救済します（不完全なエスケープは推測せず捨てます）
+7. 同じ返答で他のtoolも呼ばれた場合は、SillyTavernがそれらのtoolを実行した直後に書き戻します。空の返答メッセージが削除されていれば新しいAIメッセージとして追加するので、tool結果を受けた再生成で本文が消えることはありません
+8. MESSAGE_RECEIVEDの最初のリスナーとして書き戻すので、ストリーミング時は翻訳・TTSなど他の拡張も書き戻し後の本文を受け取ります
+9. Auto-swipeを有効にしている場合は、書き戻した本文に対して同じ判定（最小文字数・禁止語）をやり直し、当てはまればSillyTavernと同じようにスワイプします（Stopで止めた生成は除く）
+
+## Geminiでの動作
+
+- Geminiは関数の引数を、少しずつではなく完成した形でまとめて送ってきます。このため:
+  - 引数が途中で切れた状態で届くことはなく、引数からの救済は起きません
+  - ストリーミング中の逐次表示も効きません（本文は呼び出しが届いた時点でまとめて表示されます）
+- 長い文字列を引数に書かせると、Geminiは呼び出しの生成に失敗することがあります（終了理由 `MALFORMED_FUNCTION_CALL`）。このとき返答は空になりますが、Geminiは書こうとした呼び出しを `finishMessage` に入れて返すので、拡張はそこから本文を救済します。`print(default_api.write_reply(text="..."))` のようなPython風の書き方や、`<ctrl46>` で囲む書き方に対応しています
+- この救済はストリーミング時だけ効きます。非ストリーミングでは、SillyTavernのサーバーが失敗した応答をエラー（Candidate text empty）に変えて `finishMessage` を捨てるため、拡張からは取り出せません
+- 呼び出しと一緒に通常のテキストも返ってきた場合は、呼び出しの本文で置き換えます
 
 ## 既知の制限
 
-- ストリーミング中は本文が逐次表示されず、生成完了時に一括表示されます（tool引数の逐次復元は今後の課題）
 - Continuation / impersonation / quiet生成ではtool callが使えないため、通常テキストへフォールバックします
-- 上流がtool_choiceの関数名指定を受けるかは経路依存です。拒否される場合は「Force any tool」へ落としてください
-- 書き戻すテキストには、SillyTavernが通常の返答に行う後処理（「AI Output」に適用され、表示専用でもプロンプト専用でもないRegex、前後空白の除去など）が掛かりません。表示専用Regexとプロンプト専用Regexは従来どおり効きます
-- Auto-swipe を有効にしている場合、その判定は書き戻し前の空テキストに対して行われます
+- 上流がtool_choiceの関数名指定を受けるかは経路依存です。拒否される場合は「いずれかのtoolを強制」へ落としてください
 - 非ストリーミングでは、SillyTavernが返答メッセージを保存してMESSAGE_RECEIVEDを発火した後でしか納品callを捕捉できません。このため、MESSAGE_RECEIVEDやCHARACTER_MESSAGE_RENDEREDに反応する他の拡張は空テキストを受け取ります（ストリーミングでは起きません）
+- 後処理とAuto-swipeの判定には、SillyTavern本体のモジュール（`script.js` の `cleanUpMessage`、`power-user.js` の `generatedTextFiltered`）を読み込んで使います。読み込めない版では、その処理を飛ばしてそのまま書き戻します（コンソールに警告が出ます）
 - 1回の返答で `write_reply` が複数回呼ばれた場合は、空行で連結して1つの返答にします
 - 引数断片は増分形（連結してよい形）を前提にしています。累積スナップショット形で届く上流では本文が重複します
 - ToolManagerの差し替えが効かない版では、最終手段としてtoolのactionで受け取り、新しいAIメッセージとして書き戻します。この経路では切断時の救済は効きません
@@ -51,7 +67,7 @@ https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
 
 仕様の正本は `docs/SPEC.md` を参照してください。
 
-変換ロジックの確認（SillyTavern 1.19.1の生成フローを模擬したもの。実SillyTavernではありません）:
+変換ロジックの確認（SillyTavern 1.19.1の生成フローを模擬したもの。実SillyTavernではありません）。OpenAI互換・Gemini・Claude・Cohereの応答形式を再現しています。GitHub Actionsでもpushのたびに同じものを実行します:
 
 ```bash
 node --check index.js
