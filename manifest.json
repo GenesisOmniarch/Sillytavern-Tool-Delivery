@@ -1,0 +1,12 @@
+{
+    "display_name": "Tool Delivery (Anti-Truncation)",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "GenesisOmniarch",
+    "version": "0.1.0",
+    "homePage": "",
+    "auto_update": true
+}
