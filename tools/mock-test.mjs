@@ -714,6 +714,191 @@ await test('debug log / environment lines for copying', async () => {
     }
 });
 
+// ---- Requests from other extensions (SceneVault, ...) ----------------------
+
+const FLAG = { tool_delivery: { caller: 'SceneVault' } };
+const BASE_REQUEST = { chat_completion_source: 'openai', model: 'gpt-test', messages: [{ role: 'user', content: 'task' }] };
+
+// Reads a streamed result (the generator function sendRequest returns) to the end.
+async function readAll(result) {
+    const texts = [];
+    for await (const chunk of result()) texts.push(chunk.text);
+    return texts;
+}
+
+function sentBody(st) {
+    return st.serverRequests.at(-1).body;
+}
+
+await test('extension requests / public API', async () => {
+    await createSillyTavern();
+    assert.equal(globalThis.ToolDelivery.apiVersion, 1);
+    assert.equal(globalThis.ToolDelivery.requestFlag, 'tool_delivery');
+    assert.equal(globalThis.ToolDelivery.acceptsRequests(), true);
+    await createSillyTavern({ settings: { enabled: false } });
+    assert.equal(globalThis.ToolDelivery.acceptsRequests(), false);
+});
+
+await test('extension requests / unmarked requests are not touched', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(contentResponse(REPLY));
+    const data = await st.service.sendRequest({ ...BASE_REQUEST, stream: false }, false);
+    assert.equal(data.choices[0].message.content, REPLY);
+    assert.ok(!('tools' in sentBody(st)));
+    assert.ok(!('tool_delivery' in data));
+});
+
+await test('extension requests / non-streaming tool call comes back as text', async () => {
+    const st = await freshChat();
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    const body = sentBody(st);
+    assert.ok(!('tool_delivery' in body), 'the mark is not sent to the server');
+    assert.deepEqual(body.tools.map(t => t.function.name), ['write_reply']);
+    assert.equal(body.tool_choice, 'required');
+    assert.equal(data.choices[0].message.content, REPLY);
+    assert.ok(!data.choices[0].message.tool_calls, 'the call is removed');
+    assert.deepEqual(data.tool_delivery, { delivered: true, kind: 'complete' });
+    // Nothing is written into the chat.
+    assert.equal(st.chat.length, 1);
+    assertUserIntact(st);
+});
+
+await test('extension requests / non-streaming with extractData', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    const result = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, true);
+    assert.equal(result.content, REPLY);
+});
+
+await test('extension requests / non-streaming Claude and Gemini shapes', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(claudeToolCallResponse(REPLY));
+    const claude = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'claude', model: 'claude-3-5-sonnet', stream: false }, false);
+    assert.equal(sentBody(st).tool_choice, 'any');
+    assert.equal(claude.content.filter(b => b.type === 'text').map(b => b.text).join(''), REPLY);
+    assert.ok(!claude.content.some(b => b.type === 'tool_use'));
+    st.setServerReply(geminiToolCallResponse(REPLY));
+    const gemini = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'makersuite', stream: false }, false);
+    assert.equal(gemini.choices[0].message.content, REPLY);
+    assert.equal(gemini.responseContent.parts.length, 0);
+});
+
+await test('extension requests / Claude with thinking is not forced', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(claudeToolCallResponse(REPLY));
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'claude', model: 'claude-opus-5', stream: false }, false);
+    assert.equal(sentBody(st).tool_choice, 'auto');
+});
+
+await test('extension requests / plain text passes through', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(contentResponse(REPLY));
+    const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.equal(data.choices[0].message.content, REPLY);
+    assert.deepEqual(data.tool_delivery, { delivered: false, kind: null });
+});
+
+await test('extension requests / forced call modes', async () => {
+    const st = await createSillyTavern({ settings: { forceMode: 'function' } });
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.deepEqual(sentBody(st).tool_choice, { type: 'function', function: { name: 'write_reply' } });
+    const auto = await createSillyTavern({ settings: { forceMode: 'auto' } });
+    auto.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    await auto.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.equal(sentBody(auto).tool_choice, 'auto');
+});
+
+await test('extension requests / streaming tool call comes back as text', async () => {
+    const st = await freshChat();
+    st.setServerReply(toolCallStream(toolArgs(REPLY)));
+    const result = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false);
+    const texts = await readAll(result);
+    const body = sentBody(st);
+    assert.ok(!('tool_delivery' in body));
+    assert.deepEqual(body.tools.map(t => t.function.name), ['write_reply']);
+    assert.equal(texts.at(-1), REPLY);
+    assert.ok(texts.every(t => REPLY.startsWith(t)), 'every step is a prefix of the reply');
+    assert.ok(texts.filter(Boolean).length > 3, 'the reply arrives step by step');
+    assert.equal(st.chat.length, 1);
+});
+
+await test('extension requests / streaming cut off: text up to the cut', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(toolCallStream(toolArgs(REPLY)).slice(0, 6));
+    const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false));
+    assert.ok(texts.at(-1).length > 0);
+    assert.ok(REPLY.startsWith(texts.at(-1)));
+});
+
+await test('extension requests / streaming connection error is passed on', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply([...toolCallStream(toolArgs(REPLY)).slice(0, 4), STREAM_ERROR]);
+    const result = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false);
+    const seen = [];
+    await assert.rejects(async () => {
+        for await (const chunk of result()) seen.push(chunk.text);
+    });
+    assert.ok(seen.length > 0, 'chunks before the error were yielded');
+});
+
+await test('extension requests / streaming Claude and Gemini', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(claudeToolCallStream(toolArgs(REPLY)));
+    let texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'claude', model: 'claude-3-5-sonnet', stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+    st.setServerReply(geminiToolCallStream(REPLY, { leadingText: 'plain text before the call' }));
+    texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'makersuite', stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+    st.setServerReply(geminiMalformedStream(`Malformed function call: print(default_api.write_reply(text="${REPLY.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"))`));
+    texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'makersuite', stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+});
+
+await test('extension requests / streaming plain text passes through', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(contentStream(REPLY));
+    const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+});
+
+await test('extension requests / sent as they are when delivery is off', async () => {
+    for (const options of [{ settings: { enabled: false } }, { chatCompletionSettings: { function_calling: false } }]) {
+        const st = await createSillyTavern(options);
+        st.setServerReply(contentResponse(REPLY));
+        const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+        const body = sentBody(st);
+        assert.ok(!('tool_delivery' in body), 'the mark is removed');
+        assert.ok(!('tools' in body), 'no tools are added');
+        assert.equal(data.choices[0].message.content, REPLY);
+    }
+});
+
+await test('extension requests / a chat reply afterwards is still delivered', async () => {
+    const st = await freshChat();
+    st.setServerReply(toolCallStream(toolArgs('scene edits')));
+    await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false));
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
+await test('extension requests / debug log holds no reply text', async () => {
+    const st = await createSillyTavern({ settings: { debug: true } });
+    st.setServerReply(toolCallStream(toolArgs(REPLY)));
+    await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false));
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    const log = st.internals.getLogEntries().join('\n');
+    assert.match(log, /request from SceneVault #1: delivered/);
+    assert.match(log, /request from SceneVault #2: delivered/);
+    for (const piece of ['こんにちは', '引用', 'task']) {
+        assert.ok(!log.includes(piece), `log must not contain: ${piece}`);
+    }
+});
+
 await test('version / EXTENSION_VERSION matches manifest.json', async () => {
     const st = await createSillyTavern();
     const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));

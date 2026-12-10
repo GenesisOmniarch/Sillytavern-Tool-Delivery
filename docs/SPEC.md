@@ -110,3 +110,18 @@
 - Gemini 3系・Vertex AIの引数ストリーミング（`partialArgs`）。STのサーバーは有効にしないため、現状は対象外。
 - Claudeの思考判定はST 1.19.1のサーバー実装を写したもの。STがモデルの判定を変えると、強制するかどうかの判断がずれる（ずれた場合は400エラーか、強制されないだけ）。
 - tool引数での納品で、出力途中の切断が実際に消えるか（方式の前提。実運用で確認する）。
+
+## 14. 他の拡張機能からのリクエスト
+
+拡張機能がチャットの外で送るChat Completionリクエスト（SceneVaultの推敲など）は `ChatCompletionService.sendRequest` を通る。STはこれらを `quiet` 扱いで組み立て、toolを付けない（`ToolManager.canPerformToolCalls` が `quiet` を除外する）。応答も `ToolManager.parseToolCalls` / `hasToolCalls` を通らないので、10章の捕捉点は使えない。そこで、呼び出し元が目印を付けたリクエストだけを、この拡張が `ChatCompletionService.sendRequest` の段階で引き受ける。
+
+- **目印**: リクエストデータの `tool_delivery: { caller: '<拡張機能名>' }`。`globalThis.ToolDelivery`（`apiVersion: 1`, `requestFlag: 'tool_delivery'`, `acceptsRequests()`）で、受け付け可能かを確認してから付ける。接続プロファイル経由（`ConnectionManagerRequestService.sendRequest`）では `overridePayload` に入れる。プロファイルの経路も最後は `ChatCompletionService.processRequest` → `this.sendRequest` を通るので、同じ差し替えで引き受けられる。
+- **目印のないリクエスト**: 何も変えずに本来の `sendRequest` へ渡す。通常のチャット生成は `sendOpenAIRequest` を通り、ここは通らない。
+- **送らない条件**（目印を外して本来の `sendRequest` へ渡す＝素通し）: 拡張が無効／`chat_completion_source` がない／`json_schema` 付き／ストリーミングでSTの読み取り部品（`sse-stream.js`、`openai.js` の `getStreamingReply`・`tryParseStreamingError`）を読み込めない／`ToolManager.isToolCallingSupported`（接続先をリクエストの `chat_completion_source` と `custom_prompt_post_processing` に置き換えて判定）が偽。
+- **リクエスト**: 目印を外し、`tools` に `write_reply`（3章と同じ定義）を加え、`tool_choice` を3章の規則で決める。強制しない場合（Auto、思考ありのClaude）は `'auto'` を送る（STのサーバーはClaudeに常に `{ type: tool_choice }` を送るため、値が必要）。
+- **非ストリーミング**: 本来の `sendRequest` を `extractData = false` で呼んで生の応答を受け、納品callを取り除いて（10章と同じ形式: OpenAI互換・Gemini・Cohere・Claude）、本文を `extractMessageFromData` が読む位置に置く（Claudeは `text` ブロック、それ以外は `choices[0].message.content`、Cohereは `message.content`）。応答には `tool_delivery: { delivered, kind }` を付ける。呼び出し元が `extractData = true` なら `{ content, reasoning }` を返す。
+- **ストリーミング**: 本来の `sendRequest`（ST 1.19.1）と同じ手順で送って読み、各チャンクで `{ text, swipes: [], state, toolDelivery }` をyieldする。`text` は納品callから取り出した本文（途中までの引数は救済処理で読む）、callがなければ通常テキスト。toolの断片はSTの `ToolManager.parseToolCalls` を使わず自前で集める（チャットの捕捉状態や、STのfunction calling判定に影響されないため）。形式はOpenAI互換の増分、Claudeの `input_json_delta`、Geminiの `functionCall` と `MALFORMED_FUNCTION_CALL` の `finishMessage`。
+- **チャットへの影響なし**: 書き戻し・後処理（`cleanUpMessage`）・Auto-swipe・逐次表示・チャットの捕捉状態（`delivery`）には一切触れない。
+- **救済**: Salvage設定に従う（OFFなら切れた引数・失敗したGeminiの呼び出しから本文を取り出さない）。
+- **ログ**: `request from <caller> #<番号>` で、接続先・モデル・ストリーミングの有無・`tool_choice` と、結果（delivered／passed through など）と文字数だけを記録する。
+

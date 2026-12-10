@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.3.1';
+const EXTENSION_VERSION = '0.4.0';
 
 const defaultSettings = {
     enabled: true,
@@ -217,6 +217,7 @@ function getEnvironmentLines() {
         `settings: enabled=${settings.enabled}, mode=${settings.forceMode}, salvage=${settings.salvage}, preview=${settings.streamPreview}, debug=${settings.debug}`,
         `ToolManager hooks: ${installedHooks.length ? installedHooks.join(', ') : 'none (fallback: tool action)'}`,
         `SillyTavern modules: clean-up=${stModules.cleanUpMessage ? 'yes' : 'no'}, auto-swipe check=${stModules.generatedTextFiltered ? 'yes' : 'no'}`,
+        `requests from other extensions: ${requestHookInstalled ? `yes (streaming ${canStreamExternal() ? 'yes' : 'no'})` : 'no'}`,
     ];
     if (lastRequest) {
         lines.push(`last request: source=${lastRequest.source}, model=${lastRequest.model}, ${lastRequest.stream ? 'streaming' : 'non-streaming'}`);
@@ -668,36 +669,49 @@ function readSource(source, allowSalvage) {
     return parseDeliveryArgs(getRawArgs(source), { allowSalvage });
 }
 
-// Captured reply text, or null when nothing usable was captured.
-// `quiet` suppresses logging (used for the streaming preview).
-function getCapturedText({ quiet = false } = {}) {
+// Reply text of a list of captured sources, joined by blank lines.
+// Returns { text, kind } (text null when nothing usable was captured).
+// kind: 'complete', 'truncated' (cut-off arguments) or 'malformed' (failed
+// Gemini call). `onSalvage(source, result)` is told about salvaged parts.
+function combineSources(sources, { allowSalvage, onSalvage = null } = {}) {
     const parts = [];
-    const allowSalvage = getSettings().salvage !== false;
     let kind = 'complete';
-    for (const source of delivery.sources) {
+    for (const source of sources) {
         const result = readSource(source, allowSalvage);
         if (result && result.text.length > 0) {
             if (Object.hasOwn(source, 'malformed')) {
                 kind = 'malformed';
-                if (!quiet) {
-                    log('text salvaged from a failed Gemini function call; length', result.text.length, result.complete ? '' : '(cut off)');
-                }
+                onSalvage?.(source, result);
             } else if (!result.complete) {
                 kind = kind === 'malformed' ? kind : 'truncated';
-                if (!quiet) {
-                    log('arguments were cut off; salvaged length', result.text.length);
-                }
+                onSalvage?.(source, result);
             }
             parts.push(result.text);
         }
     }
+    return { text: parts.length > 0 ? parts.join('\n\n') : null, kind };
+}
+
+// Captured reply text, or null when nothing usable was captured.
+// `quiet` suppresses logging (used for the streaming preview).
+function getCapturedText({ quiet = false } = {}) {
+    const { text, kind } = combineSources(delivery.sources, {
+        allowSalvage: getSettings().salvage !== false,
+        onSalvage: quiet ? null : (source, result) => {
+            if (Object.hasOwn(source, 'malformed')) {
+                log('text salvaged from a failed Gemini function call; length', result.text.length, result.complete ? '' : '(cut off)');
+            } else {
+                log('arguments were cut off; salvaged length', result.text.length);
+            }
+        },
+    });
     if (!quiet) {
         delivery.captureKind = kind;
     }
     if (!quiet && delivery.sources.length > 1) {
         log('multiple delivery calls captured:', delivery.sources.length);
     }
-    return parts.length > 0 ? parts.join('\n\n') : null;
+    return text;
 }
 
 // ---- SillyTavern modules ----------------------------------------------------
@@ -748,6 +762,30 @@ async function loadStModules() {
     }
     if (!stModules.cleanUpMessage) {
         warn('cleanUpMessage is not available: "AI Output" regex scripts and trimming are not applied to delivered replies.');
+    }
+    // For streamed requests from other extensions (see "Requests from other
+    // extensions").
+    try {
+        const sseStream = await importModule(ST_SSE_STREAM_PATH);
+        if (typeof sseStream?.default === 'function') {
+            streamModules.EventSourceStream = sseStream.default;
+        }
+    } catch (error) {
+        logError('sse-stream.js not loadable', error);
+    }
+    try {
+        const openai = await importModule(ST_OPENAI_PATH);
+        if (typeof openai?.getStreamingReply === 'function') {
+            streamModules.getStreamingReply = openai.getStreamingReply;
+        }
+        if (typeof openai?.tryParseStreamingError === 'function') {
+            streamModules.tryParseStreamingError = openai.tryParseStreamingError;
+        }
+    } catch (error) {
+        logError('openai.js not loadable', error);
+    }
+    if (!canStreamExternal()) {
+        warn('Streamed requests from other extensions (SceneVault, ...) are sent without write_reply: SillyTavern\'s streaming reader is not loadable.');
     }
 }
 
@@ -1045,14 +1083,16 @@ function captureMalformedGeminiCall(parsed) {
     addSource({ malformed: candidate.finishMessage });
 }
 
-// Strips our call from non-streaming response data and captures its raw
-// arguments. Returns true when something was captured.
-function captureFromResponseData(data) {
-    let captured = false;
+// Strips our call from non-streaming response data (in place). For each
+// call of ours, onCapture(source, format) receives its raw arguments; for
+// each other tool call, onOther(name). Returns the format of the last
+// captured call, or null when none was found.
+function stripDeliveryCalls(data, { onCapture, onOther = () => {} }) {
     let format = null;
-    if (trace && Array.isArray(data?.choices)) {
-        noteFinishReason(data.choices[0]?.finish_reason);
-    }
+    const capture = (source, name) => {
+        onCapture(source, name);
+        format = name;
+    };
 
     // OpenAI-compatible: choices[index 0].message.tool_calls
     if (Array.isArray(data?.choices)) {
@@ -1062,11 +1102,9 @@ function captureFromResponseData(data) {
             const remaining = [];
             for (const call of toolCalls) {
                 if (isDeliveryCall(call)) {
-                    addSource(call);
-                    captured = true;
-                    format = 'OpenAI-compatible';
+                    capture(call, 'OpenAI-compatible');
                 } else {
-                    noteOtherCall(getCallName(call));
+                    onOther(getCallName(call));
                     remaining.push(call);
                 }
             }
@@ -1078,13 +1116,11 @@ function captureFromResponseData(data) {
     if (Array.isArray(data?.responseContent?.parts)) {
         data.responseContent.parts = data.responseContent.parts.filter((part) => {
             if (part?.functionCall && isDeliveryCall(part.functionCall)) {
-                addSource({ raw: part.functionCall.args ?? '' });
-                captured = true;
-                format = 'Gemini';
+                capture({ raw: part.functionCall.args ?? '' }, 'Gemini');
                 return false;
             }
             if (part?.functionCall) {
-                noteOtherCall(getCallName(part.functionCall));
+                onOther(getCallName(part.functionCall));
             }
             return true;
         });
@@ -1095,12 +1131,10 @@ function captureFromResponseData(data) {
         const calls = Array.isArray(data.message.tool_calls) ? data.message.tool_calls : [data.message.tool_calls];
         const remaining = calls.filter((call) => {
             if (isDeliveryCall(call)) {
-                addSource(call);
-                captured = true;
-                format = 'Cohere';
+                capture(call, 'Cohere');
                 return false;
             }
-            noteOtherCall(getCallName(call));
+            onOther(getCallName(call));
             return true;
         });
         if (remaining.length !== calls.length) {
@@ -1112,23 +1146,30 @@ function captureFromResponseData(data) {
     if (Array.isArray(data?.content)) {
         data.content = data.content.filter((block) => {
             if (block?.type === 'tool_use' && isDeliveryCall(block)) {
-                addSource({ raw: block.input ?? '' });
-                captured = true;
-                format = 'Claude';
+                capture({ raw: block.input ?? '' }, 'Claude');
                 return false;
             }
             if (block?.type === 'tool_use') {
-                noteOtherCall(getCallName(block));
+                onOther(getCallName(block));
             }
             return true;
         });
     }
+    return format;
+}
 
-    if (captured && trace) {
+// Strips our call from non-streaming response data and captures its raw
+// arguments. Returns true when something was captured.
+function captureFromResponseData(data) {
+    if (trace && Array.isArray(data?.choices)) {
+        noteFinishReason(data.choices[0]?.finish_reason);
+    }
+    const format = stripDeliveryCalls(data, { onCapture: addSource, onOther: noteOtherCall });
+    if (format && trace) {
         trace.format = format;
         log(`#${trace.id} write_reply captured from the non-streaming response (${format})`);
     }
-    return captured;
+    return format !== null;
 }
 
 function installToolManagerOverrides() {
@@ -1240,24 +1281,30 @@ function installToolManagerOverrides() {
     }
 }
 
+const DELIVERY_TOOL_DESCRIPTION = 'Deliver your complete reply. Put the entire reply text, in full, into the text argument. This is the only channel for your reply.';
+
+function getDeliveryToolParameters() {
+    return {
+        $schema: 'http://json-schema.org/draft-04/schema#',
+        type: 'object',
+        properties: {
+            text: {
+                type: 'string',
+                description: 'The complete reply text, exactly as it should appear in the chat.',
+            },
+        },
+        required: ['text'],
+    };
+}
+
 function registerDeliveryTool() {
     const ctx = getCtx();
     const settings = getSettings();
     ctx.registerFunctionTool({
         name: settings.toolName,
         displayName: 'Write Reply',
-        description: 'Deliver your complete reply. Put the entire reply text, in full, into the text argument. This is the only channel for your reply.',
-        parameters: {
-            $schema: 'http://json-schema.org/draft-04/schema#',
-            type: 'object',
-            properties: {
-                text: {
-                    type: 'string',
-                    description: 'The complete reply text, exactly as it should appear in the chat.',
-                },
-            },
-            required: ['text'],
-        },
+        description: DELIVERY_TOOL_DESCRIPTION,
+        parameters: getDeliveryToolParameters(),
         action: async (args) => {
             // Last-resort path: only reached when the parse-stage capture did
             // not run. SillyTavern may already have deleted the empty reply
@@ -1411,6 +1458,352 @@ async function onGenerationEnded() {
     scheduleSummary();
 }
 
+// ---- Requests from other extensions -------------------------------------------
+// Other extensions (SceneVault, ...) send their own Chat Completion requests
+// through SillyTavern's ChatCompletionService, outside of a chat generation.
+// SillyTavern puts no tools into those requests, so the model answers them in
+// plain text. A caller that wants its reply delivered through write_reply as
+// well marks its request data with `tool_delivery: { caller: '<name>' }`.
+// For a marked request this extension:
+// - removes the mark, adds write_reply and sets tool_choice with the same
+//   settings as for chat replies (enabled, forced call mode, salvage),
+// - sends the request itself and takes the reply out of the call,
+// - hands the reply back as ordinary text, in the shapes
+//   ChatCompletionService.sendRequest returns: a response object
+//   (extractData = false; the text is put where extractMessageFromData
+//   reads it), { content, reasoning } (extractData = true), or for a
+//   streamed request a function creating an async generator that yields
+//   { text, swipes, state } with the reply text so far.
+// Nothing is written into the chat, and no clean-up (regex, trimming) is
+// applied: the caller gets the text the model wrote. Requests without the
+// mark are not touched.
+const REQUEST_FLAG = 'tool_delivery';
+const ST_SSE_STREAM_PATH = '../../../sse-stream.js';
+const ST_OPENAI_PATH = '../../../openai.js';
+const CHAT_COMPLETION_URL = '/api/backends/chat-completions/generate';
+// Pieces of SillyTavern's streaming reader (same as ChatCompletionService
+// uses), loaded with the other modules.
+const streamModules = {
+    EventSourceStream: null,
+    getStreamingReply: null,
+    tryParseStreamingError: null,
+};
+let requestHookInstalled = false;
+let externalCounter = 0;
+
+function canStreamExternal() {
+    return !!(streamModules.EventSourceStream && streamModules.getStreamingReply && streamModules.tryParseStreamingError);
+}
+
+function getCallerName(flag) {
+    const name = String(flag?.caller ?? '').replace(/[^\w .-]/g, '').trim().slice(0, 40);
+    return name || 'extension';
+}
+
+// Why a marked request is sent without write_reply, or null when it gets it.
+// Follows what decides it for chat replies: the extension switch, and
+// SillyTavern's own check of function calling for the request's connection
+// (Enable function calling, Prompt Post-Processing, the model).
+function getExternalSkipReason(request) {
+    const settings = getSettings();
+    if (!settings.enabled) {
+        return 'extension disabled';
+    }
+    if (!request.chat_completion_source) {
+        return 'not a Chat Completion request';
+    }
+    if (request.json_schema) {
+        return 'structured output request';
+    }
+    if (request.stream && !canStreamExternal()) {
+        return 'SillyTavern streaming modules not loadable';
+    }
+    const ctx = getCtx();
+    const toolManager = ctx.ToolManager ?? SillyTavern.ToolManager;
+    const connection = { ...(ctx.chatCompletionSettings ?? {}), chat_completion_source: request.chat_completion_source };
+    if (request.custom_prompt_post_processing !== undefined) {
+        connection.custom_prompt_post_processing = request.custom_prompt_post_processing;
+    }
+    if (typeof toolManager?.isToolCallingSupported === 'function') {
+        try {
+            if (!toolManager.isToolCallingSupported(connection, request.model)) {
+                return 'function calling is off or not supported for this connection';
+            }
+        } catch (error) {
+            logError('function calling check failed', error);
+            return 'function calling check failed';
+        }
+    } else if (!connection.function_calling) {
+        return 'function calling is off';
+    }
+    return null;
+}
+
+// Adds write_reply and the tool_choice for the connection to a request.
+function addDeliveryTool(request) {
+    const settings = getSettings();
+    const tools = Array.isArray(request.tools) ? request.tools.filter(tool => tool?.function?.name !== settings.toolName) : [];
+    tools.push({
+        type: 'function',
+        function: { name: settings.toolName, description: DELIVERY_TOOL_DESCRIPTION, parameters: getDeliveryToolParameters() },
+    });
+    request.tools = tools;
+    // Auto (and Claude with thinking) still sends a value: SillyTavern's
+    // server always passes one on for Claude.
+    request.tool_choice = resolveToolChoice(settings, request) ?? 'auto';
+}
+
+// Reasoning of a non-streaming response, for extractData = true.
+function getResponseReasoning(data) {
+    const message = (data?.choices?.find?.(c => c?.index === 0) ?? data?.choices?.[0])?.message;
+    if (typeof message?.reasoning_content === 'string') {
+        return message.reasoning_content;
+    }
+    if (typeof message?.reasoning === 'string') {
+        return message.reasoning;
+    }
+    if (Array.isArray(data?.content)) {
+        return data.content.filter(block => block?.type === 'thinking').map(block => block.thinking ?? '').join('\n\n');
+    }
+    return '';
+}
+
+// Puts the reply text where SillyTavern's extractMessageFromData reads it
+// for Chat Completion: Claude's text blocks, choices[0].message.content
+// (OpenAI-compatible, and Gemini as SillyTavern's server wraps it), or
+// Cohere's message.content.
+function putReplyText(data, text) {
+    if (Array.isArray(data.content)) {
+        data.content = [...data.content.filter(block => block?.type !== 'text'), { type: 'text', text }];
+        return;
+    }
+    if (Array.isArray(data.choices) && data.choices.length > 0) {
+        const choice = data.choices.find(c => c?.index === 0) ?? data.choices[0];
+        choice.message = { ...(choice.message ?? {}), content: text };
+        if (Array.isArray(choice.message.tool_calls) && choice.message.tool_calls.length === 0) {
+            delete choice.message.tool_calls;
+        }
+        return;
+    }
+    if (data.message && typeof data.message === 'object') {
+        data.message.content = [{ type: 'text', text }];
+        return;
+    }
+    data.choices = [{ index: 0, message: { role: 'assistant', content: text } }];
+}
+
+function finishExternalResponse(data, extractData, label) {
+    const sources = [];
+    let format = null;
+    if (data && typeof data === 'object') {
+        format = stripDeliveryCalls(data, { onCapture: source => sources.push(source) });
+    }
+    const { text, kind } = combineSources(sources, { allowSalvage: getSettings().salvage !== false });
+    if (text !== null) {
+        putReplyText(data, text);
+        logSummary(`${label}: delivered${kind === 'complete' ? '' : ', salvaged from cut-off arguments'} (${text.length} chars, ${format}, non-streaming)`);
+    } else if (sources.length > 0) {
+        logSummary(`${label}: write_reply seen, but it held no usable text`);
+    } else {
+        logSummary(`${label}: passed through (no write_reply call, non-streaming)`);
+    }
+    if (data && typeof data === 'object') {
+        data.tool_delivery = { delivered: text !== null, kind: text !== null ? kind : null };
+    }
+    if (!extractData) {
+        return data;
+    }
+    const ctx = getCtx();
+    const content = text ?? (typeof ctx.extractMessageFromData === 'function' ? ctx.extractMessageFromData(data, 'openai') : '');
+    return { content, reasoning: getResponseReasoning(data) };
+}
+
+// Streamed tool calls of choice 0, as { name, args } by stream position.
+// Same formats SillyTavern's ToolManager.parseToolCalls reads: OpenAI-
+// compatible deltas (arguments concatenated), Claude tool_use blocks with
+// input_json_delta, Gemini functionCall parts (whole arguments). A Gemini
+// call that failed (MALFORMED_FUNCTION_CALL) is kept from finishMessage.
+function collectStreamedCalls(collected, parsed) {
+    for (const choice of Array.isArray(parsed?.choices) ? parsed.choices : []) {
+        const deltas = choice?.delta?.tool_calls;
+        if ((choice?.index ?? 0) !== 0 || !Array.isArray(deltas)) {
+            continue;
+        }
+        deltas.forEach((delta, position) => {
+            const key = `oai:${typeof delta?.index === 'number' ? delta.index : position}`;
+            let entry = collected.calls.get(key);
+            if (!entry) {
+                entry = { name: null, args: '' };
+                collected.calls.set(key, entry);
+            }
+            entry.name = entry.name || delta?.function?.name || null;
+            const args = delta?.function?.arguments;
+            if (typeof args === 'string') {
+                entry.args = (typeof entry.args === 'string' ? entry.args : '') + args;
+            } else if (args && typeof args === 'object') {
+                entry.args = args;
+            }
+        });
+    }
+    if (parsed?.content_block?.type === 'tool_use') {
+        collected.calls.set(`claude:${parsed.index ?? 0}`, { name: parsed.content_block.name ?? null, args: '', input: parsed.content_block.input });
+    }
+    if (parsed?.delta?.type === 'input_json_delta') {
+        const entry = collected.calls.get(`claude:${parsed.index ?? 0}`);
+        if (entry) {
+            entry.args += parsed.delta.partial_json ?? '';
+        }
+    }
+    if (Array.isArray(parsed?.candidates)) {
+        const candidate = parsed.candidates[0];
+        for (const part of candidate?.content?.parts ?? []) {
+            if (part?.functionCall) {
+                collected.calls.set(`gemini:${collected.calls.size}`, { name: part.functionCall.name ?? null, args: part.functionCall.args ?? '' });
+            }
+        }
+        if (candidate?.finishReason === 'MALFORMED_FUNCTION_CALL' && typeof candidate.finishMessage === 'string'
+            && candidate.finishMessage.includes(getSettings().toolName)) {
+            collected.malformed.push(candidate.finishMessage);
+        }
+    }
+}
+
+function getStreamedSources(collected) {
+    const toolName = getSettings().toolName;
+    const sources = [];
+    for (const entry of collected.calls.values()) {
+        if (entry.name === toolName) {
+            const hasDeltas = typeof entry.args === 'string' && entry.args !== '';
+            sources.push({ raw: hasDeltas || entry.input === undefined ? entry.args : entry.input });
+        }
+    }
+    for (const message of collected.malformed) {
+        sources.push({ malformed: message });
+    }
+    return sources;
+}
+
+// Sends a marked streaming request and reads it the way
+// ChatCompletionService.sendRequest does (SillyTavern 1.19.1), yielding the
+// reply taken out of write_reply (or the plain text when the model wrote no
+// call).
+async function sendExternalStream(request, signal, label) {
+    const response = await fetch(CHAT_COMPLETION_URL, {
+        method: 'POST',
+        headers: getCtx().getRequestHeaders(),
+        cache: 'no-cache',
+        body: JSON.stringify(request),
+        signal: signal ?? new AbortController().signal,
+    });
+    if (!response.ok) {
+        const text = await response.text();
+        streamModules.tryParseStreamingError(response, text, { quiet: true });
+        throw new Error(`Got response status ${response.status}`);
+    }
+    const eventStream = new streamModules.EventSourceStream();
+    response.body.pipeThrough(eventStream);
+    const reader = eventStream.readable.getReader();
+    return async function* streamData() {
+        let plain = '';
+        const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
+        const collected = { calls: new Map(), malformed: [] };
+        let result = { text: null, kind: 'complete' };
+        let sources = [];
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                    return;
+                }
+                const rawData = value.data;
+                if (rawData === '[DONE]') {
+                    return;
+                }
+                streamModules.tryParseStreamingError(response, rawData, { quiet: true });
+                const parsed = JSON.parse(rawData);
+                const reply = streamModules.getStreamingReply(parsed, state, {
+                    chatCompletionSource: request.chat_completion_source,
+                    overrideShowThoughts: true,
+                });
+                if (!(Array.isArray(parsed?.choices) && parsed.choices[0]?.index > 0)) {
+                    plain += reply;
+                }
+                collectStreamedCalls(collected, parsed);
+                sources = getStreamedSources(collected);
+                result = combineSources(sources, { allowSalvage: getSettings().salvage !== false });
+                yield {
+                    text: result.text ?? plain,
+                    swipes: [],
+                    state,
+                    toolDelivery: { delivered: result.text !== null, kind: result.text !== null ? result.kind : null },
+                };
+            }
+        } finally {
+            if (result.text !== null) {
+                const salvaged = result.kind === 'complete' ? '' : result.kind === 'truncated' ? ', salvaged from cut-off arguments' : ', salvaged from a failed Gemini call';
+                logSummary(`${label}: delivered${salvaged} (${result.text.length} chars, streaming)`);
+            } else if (sources.length > 0) {
+                logSummary(`${label}: write_reply seen, but it held no usable text`);
+            } else {
+                logSummary(`${label}: passed through (no write_reply call, ${plain.length} chars, streaming)`);
+            }
+        }
+    };
+}
+
+function installRequestServiceOverride() {
+    const service = getCtx().ChatCompletionService;
+    if (typeof service?.sendRequest !== 'function') {
+        warn('ChatCompletionService is not available; requests from other extensions are sent without write_reply');
+        return;
+    }
+    if (service.sendRequest.__toolDelivery) {
+        requestHookInstalled = true;
+        return;
+    }
+    const vanillaSendRequest = service.sendRequest;
+    const override = async function (data, extractData = true, signal = null) {
+        const self = this ?? service;
+        if (!data || typeof data !== 'object' || !Object.hasOwn(data, REQUEST_FLAG)) {
+            return vanillaSendRequest.call(self, data, extractData, signal);
+        }
+        const request = { ...data };
+        const caller = getCallerName(request[REQUEST_FLAG]);
+        delete request[REQUEST_FLAG];
+        const label = `request from ${caller} #${++externalCounter}`;
+        const skipReason = getExternalSkipReason(request);
+        if (skipReason) {
+            log(`${label}: sent without write_reply (${skipReason})`);
+            return vanillaSendRequest.call(self, request, extractData, signal);
+        }
+        addDeliveryTool(request);
+        log(`${label}: source=${request.chat_completion_source}, model=${request.model ?? 'unknown'}, ${request.stream ? 'streaming' : 'non-streaming'}, tool_choice ${JSON.stringify(request.tool_choice)}`);
+        if (request.stream) {
+            return sendExternalStream(request, signal, label);
+        }
+        const json = await vanillaSendRequest.call(self, request, false, signal);
+        return finishExternalResponse(json, extractData, label);
+    };
+    override.__toolDelivery = true;
+    service.sendRequest = override;
+    requestHookInstalled = true;
+}
+
+// What other extensions see of this one: globalThis.ToolDelivery.
+function exposePublicApi() {
+    globalThis.ToolDelivery = Object.freeze({
+        version: EXTENSION_VERSION,
+        apiVersion: 1,
+        // The key to put into Chat Completion request data, with
+        // { caller: '<extension name>' } as its value.
+        requestFlag: REQUEST_FLAG,
+        // Whether marked requests are delivered through write_reply now.
+        // Off when the extension is disabled. (Function calling and the
+        // connection are checked per request.)
+        acceptsRequests: () => requestHookInstalled && getSettings().enabled !== false,
+    });
+}
+
 const UI_TEXT = {
     en: {
         enabled: 'Enable tool delivery',
@@ -1527,6 +1920,8 @@ jQuery(async () => {
     await loadStModules();
     registerDeliveryTool();
     installToolManagerOverrides();
+    installRequestServiceOverride();
+    exposePublicApi();
 
     const eventTypes = ctx.eventTypes ?? {};
     if (eventTypes.GENERATION_STARTED) {

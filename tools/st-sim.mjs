@@ -109,8 +109,9 @@ function createToolManager() {
             tools.set(def.name, def);
         }
 
-        static isToolCallingSupported() {
-            return true;
+        // Function calling as configured (settings default to the current ones).
+        static isToolCallingSupported(settings = null) {
+            return settings ? settings.function_calling !== false : true;
         }
 
         static getRequestTools() {
@@ -217,7 +218,10 @@ function createToolManager() {
 // `regexScripts` are [find, replace] pairs the simulated cleanUpMessage
 // applies, standing in for "AI Output" regex scripts.
 // `stModules: false` makes SillyTavern's modules unloadable.
-export async function createSillyTavern({ exposeToolManager = true, settings = {}, request = {}, beforeLoad = null, powerUser = {}, regexScripts = [], stModules = true, savedSettings = null } = {}) {
+// `chatCompletionSettings` sets SillyTavern's Chat Completion settings
+// (function_calling, ...), `exposeService: false` leaves ChatCompletionService
+// out of the context.
+export async function createSillyTavern({ exposeToolManager = true, exposeService = true, settings = {}, request = {}, beforeLoad = null, powerUser = {}, regexScripts = [], stModules = true, savedSettings = null, chatCompletionSettings = {} } = {}) {
     const eventSource = createEventSource();
     if (beforeLoad) beforeLoad(eventSource, EVENTS);
     const ToolManager = createToolManager();
@@ -247,8 +251,76 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         if (!stModules) throw new Error(`cannot load ${modulePath}`);
         if (modulePath.endsWith('/script.js')) return { cleanUpMessage, CLIENT_VERSION: 'SillyTavern:1.19.0:Cohee#1207' };
         if (modulePath.endsWith('/power-user.js')) return { generatedTextFiltered, power_user };
+        if (modulePath.endsWith('/sse-stream.js')) return { default: EventSourceStream };
+        if (modulePath.endsWith('/openai.js')) return { getStreamingReply, tryParseStreamingError };
         throw new Error(`unknown module ${modulePath}`);
     }
+
+    // ---- Requests outside of a chat generation (ChatCompletionService) ----
+    // The simulated server answers the next request with `serverReply`:
+    // a response object (non-streaming) or an array of parsed SSE chunks
+    // (streaming; STREAM_ERROR cuts the connection).
+    const oai_settings = { function_calling: true, chat_completion_source: 'openai', custom_prompt_post_processing: '', ...chatCompletionSettings };
+    let serverReply = null;
+    const serverRequests = [];
+
+    function sseResponse(chunks) {
+        const encoder = new TextEncoder();
+        // One chunk per read, so that a cut connection fails after the
+        // chunks before it were read (like a real stream).
+        let next = 0;
+        const body = new ReadableStream({
+            pull(controller) {
+                if (next >= chunks.length) {
+                    controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                    controller.close();
+                    return;
+                }
+                const chunk = chunks[next++];
+                if (chunk === STREAM_ERROR) {
+                    controller.error(new Error('network error'));
+                    return;
+                }
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+            },
+        }, { highWaterMark: 0 });
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+
+    async function serverFetch(url, init) {
+        const body = JSON.parse(init.body);
+        serverRequests.push({ url, body });
+        if (body.stream) return sseResponse(serverReply ?? []);
+        return new Response(JSON.stringify(serverReply ?? {}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+
+    const ChatCompletionService = {
+        TYPE: 'openai',
+        // Like ChatCompletionService.sendRequest in 1.19.1.
+        async sendRequest(data, extractData = true, signal = null) {
+            const response = await serverFetch('/api/backends/chat-completions/generate', { body: JSON.stringify(data), signal });
+            if (!data.stream) {
+                const json = await response.json();
+                if (!response.ok || json.error) throw new Error(String(json.error?.message || 'Response not OK'));
+                if (!extractData) return json;
+                return { content: extractMessageFromData(json), reasoning: '' };
+            }
+            const eventStream = new EventSourceStream();
+            response.body.pipeThrough(eventStream);
+            const reader = eventStream.readable.getReader();
+            return async function* streamData() {
+                let text = '';
+                const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done || value.data === '[DONE]') return;
+                    const parsed = JSON.parse(value.data);
+                    text += getStreamingReply(parsed, state);
+                    yield { text, swipes: [], state };
+                }
+            };
+        },
+    };
     let stopButtonVisible = false;
     let lastRequest = null;
 
@@ -299,6 +371,10 @@ export async function createSillyTavern({ exposeToolManager = true, settings = {
         eventTypes: EVENTS,
         extensionSettings,
         ToolManager: exposeToolManager ? ToolManager : undefined,
+        ChatCompletionService: exposeService ? ChatCompletionService : undefined,
+        chatCompletionSettings: oai_settings,
+        getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        extractMessageFromData,
         registerFunctionTool: def => ToolManager.registerFunctionTool(def),
         updateMessageBlock: () => { stats.renders++; },
         saveReply,
@@ -331,6 +407,8 @@ return {
     getEnvironmentLines: typeof getEnvironmentLines === 'function' ? getEnvironmentLines : undefined,
     EXTENSION_VERSION: typeof EXTENSION_VERSION === 'string' ? EXTENSION_VERSION : undefined,
 };`);
+    // The extension sends streamed requests with fetch.
+    globalThis.fetch = serverFetch;
     const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub, importModule);
     Object.assign(extensionSettings.tool_delivery ?? {}, settings);
     for (const fn of readyCallbacks) await fn();
@@ -463,12 +541,63 @@ return {
         registerTool: def => ToolManager.registerFunctionTool(def),
         changeChat: () => eventSource.emit(EVENTS.CHAT_CHANGED, 'other-chat'),
         get lastRequest() { return lastRequest; },
+        service: ChatCompletionService,
+        chatCompletionSettings: oai_settings,
+        serverRequests,
+        setServerReply: (reply) => { serverReply = reply; },
+        useFetch: () => { globalThis.fetch = serverFetch; },
         addUserMessage,
         addCharMessage,
         generateStreaming,
         generateNonStreaming,
         settle: () => new Promise(r => setTimeout(r, 0)),
     };
+}
+
+// SillyTavern's SSE reader (sse-stream.js): bytes in, { data } events out.
+class EventSourceStream extends TransformStream {
+    constructor() {
+        const decoder = new TextDecoder();
+        let buffer = '';
+        super({
+            transform(bytes, controller) {
+                buffer += decoder.decode(bytes, { stream: true });
+                let end;
+                while ((end = buffer.indexOf('\n\n')) >= 0) {
+                    const block = buffer.slice(0, end);
+                    buffer = buffer.slice(end + 2);
+                    const data = block.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n');
+                    if (data) controller.enqueue({ data });
+                }
+            },
+        });
+    }
+}
+
+// Like openai.js getStreamingReply: the text of a chunk; reasoning goes to state.
+function getStreamingReply(parsed, state) {
+    const reasoning = parsed?.choices?.[0]?.delta?.reasoning_content;
+    if (typeof reasoning === 'string') state.reasoning += reasoning;
+    return streamingText(parsed);
+}
+
+// Like openai.js tryParseStreamingError: throws on an error payload.
+function tryParseStreamingError(_response, raw) {
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return;
+    }
+    if (parsed?.error) throw new Error(parsed.error.message ?? 'stream error');
+}
+
+// Like script.js extractMessageFromData for Chat Completion.
+function extractMessageFromData(data) {
+    if (typeof data === 'string') return data;
+    return data?.content?.filter?.(p => p.type === 'text')?.map(p => p.text)?.join('\n\n')
+        ?? data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.text
+        ?? data?.message?.content?.[0]?.text ?? '';
 }
 
 // Text a streaming chunk adds to the reply (OpenAI, Claude, Gemini shapes).
