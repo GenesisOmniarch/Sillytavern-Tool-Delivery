@@ -19,7 +19,7 @@
 1. `tools` に `write_reply` を1件登録する（STのfunction calling経由）。
    - description: 返答全文をtext引数へ書くための納品用関数である旨。文脈を関数のdescriptionへ移す方式（context wrapping）は使わない。キャッシュ可能なプレフィックスが壊れるため。
    - parameters: `{ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }`。フィールドはtext単独に絞る。
-2. 強制呼び出しを設定する。既定は `tool_choice: {"type":"function","function":{"name":"write_reply"}}`。上流が関数名指定を受けない場合は `tool_choice: "required"`（Force any tool）へ落とす。
+2. 強制呼び出しを設定する。既定は `tool_choice: "required"`（Force any tool）。設定で関数名指定 `tool_choice: {"type":"function","function":{"name":"write_reply"}}` に切り替えられる（上流が受けない場合は required に戻す）。
    - 接続先がClaude（`chat_completion_source: "claude"`）の場合、STのサーバーは `tool_choice` を `{ type: <値> }` に包んでAnthropicへ送る。オブジェクトや `"required"` は不正な形になるため、どちらの強制モードでも文字列 `"any"` を送る（関数名指定はこの経路では表現できない）。
    - Gemini（`makersuite` / `vertexai`）では、STのサーバーが関数名指定を `functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["write_reply"] }` に、`"required"` を `mode: "ANY"` に変換する。拡張は既定の形のまま送る。
    - Claudeで拡張思考が有効になるリクエストでは強制しない（Anthropicは思考中の強制tool呼び出しを拒否する）。判定はST 1.19.1のサーバーに合わせる: 思考対応モデル（`claude-3-7` / `opus-4` / `sonnet-4` / `haiku-4-5` 系）は `reasoning_effort` が `auto` 以外なら思考あり、Fable / Claude 5（`opus-5` / `sonnet-5`）は常に思考あり。

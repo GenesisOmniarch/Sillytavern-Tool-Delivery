@@ -66,7 +66,8 @@ await test('streaming / normal tool call', async () => {
     assertUserIntact(st);
     assert.equal(st.chat[1].mes, REPLY);
     assert.equal(st.stats.deletes, 0, 'empty reply message must not be deleted');
-    assert.deepEqual(st.lastRequest.tool_choice, { type: 'function', function: { name: 'write_reply' } });
+    // Default mode: Force any tool.
+    assert.equal(st.lastRequest.tool_choice, 'required');
 });
 
 await test('streaming / truncated arguments (stream ends normally)', async () => {
@@ -356,7 +357,7 @@ async function geminiChat(options = {}) {
 }
 
 await test('gemini streaming / function call delivered', async () => {
-    const st = await geminiChat();
+    const st = await geminiChat({ settings: { forceMode: 'function' } });
     await st.generateStreaming('normal', geminiToolCallStream(REPLY));
     await st.settle();
     assertCleanHistory(st, 2);
@@ -453,7 +454,7 @@ await test('gemini non-streaming / empty candidate error leaves the chat alone',
 });
 
 await test('gemini / vertexai source forces the named function too', async () => {
-    const st = await freshChat({ request: { chat_completion_source: 'vertexai', model: 'gemini-2.5-pro' } });
+    const st = await freshChat({ settings: { forceMode: 'function' }, request: { chat_completion_source: 'vertexai', model: 'gemini-2.5-pro' } });
     await st.generateNonStreaming('normal', geminiToolCallResponse(REPLY));
     await st.settle();
     assert.deepEqual(st.lastRequest.tool_choice, NAMED);
@@ -569,11 +570,20 @@ await test('auto-swipe / not after the user pressed Stop', async () => {
 
 // ---- Settings ------------------------------------------------------------------------
 
+await test('settings / a new install forces any tool by default', async () => {
+    const st = await freshChat({ request: { chat_completion_source: 'makersuite', model: 'gemini-2.5-pro' } });
+    await st.generateNonStreaming('normal', geminiToolCallResponse(REPLY));
+    await st.settle();
+    assert.equal(st.lastRequest.tool_choice, 'required');
+    assert.equal(st.chat[1].mes, REPLY);
+});
+
 await test('settings / options added later are filled in for saved settings', async () => {
-    const st = await freshChat({ savedSettings: { enabled: true, toolName: 'write_reply', forceMode: 'required', debug: false } });
+    // A choice saved before the default changed is kept.
+    const st = await freshChat({ savedSettings: { enabled: true, toolName: 'write_reply', forceMode: 'function', debug: false } });
     await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)), { chunkDelayMs: 30 });
     await st.settle();
-    assert.equal(st.lastRequest.tool_choice, 'required', 'saved choice kept');
+    assert.deepEqual(st.lastRequest.tool_choice, NAMED, 'saved choice kept');
     assert.ok(st.internals.getPreviewText(), 'streamPreview default applied');
     assert.equal(st.chat[1].mes, REPLY);
 });
@@ -697,7 +707,7 @@ await test('debug log / environment lines for copying', async () => {
     await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
     const lines = st.internals.getEnvironmentLines().join('\n');
     assert.match(lines, /SillyTavern 1\.19\.0/);
-    assert.match(lines, /settings: enabled=true, mode=function, salvage=true, preview=true, debug=false/);
+    assert.match(lines, /settings: enabled=true, mode=required, salvage=true, preview=true, debug=false/);
     assert.match(lines, /last request: source=openai, model=gpt-test, non-streaming/);
     for (const value of Object.values(SECRET_PRESET)) {
         assert.ok(!lines.includes(String(value)), `preset value must not be in the environment lines: ${value}`);

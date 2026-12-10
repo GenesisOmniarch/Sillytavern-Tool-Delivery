@@ -25,8 +25,8 @@ https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
 設定画面の表示言語は、SillyTavernの言語設定が日本語なら日本語になります。
 
 - tool納品を有効にする（Enable tool delivery）: 拡張の有効/無効
-- 呼び出しの強制（Forced call mode）: `write_replyを強制`（関数名指定）/ `いずれかのtoolを強制`（required）/ `自動`（強制しない）。上流が関数名指定を受けない場合は required へ落としてください
-  - Geminiでは、関数名指定は `functionCallingConfig: { mode: ANY, allowedFunctionNames: [write_reply] }` に変換されます
+- 呼び出しの強制（Forced call mode）: `write_replyを強制`（関数名指定）/ `いずれかのtoolを強制`（required、既定）/ `自動`（強制しない）
+  - Geminiでは、required は `functionCallingConfig: { mode: ANY }` に、関数名指定は `functionCallingConfig: { mode: ANY, allowedFunctionNames: [write_reply] }` に変換されます
   - Claude（接続先がClaude）では、どちらの強制モードでも `any` を送ります（SillyTavernのClaude経路は関数名指定を渡せないため）。拡張思考が有効になるリクエストでは、Anthropicが強制を受け付けないので強制しません
 - 途中で切れた返答を救済する（Salvage cut-off replies）: 引数が途中で切れた場合や、Geminiの呼び出しが失敗した場合に、取り出せた分の本文を書き戻します
 - ストリーミング中に本文を表示する（Show the reply while streaming）: 引数が少しずつ届く接続先で、生成中の本文を表示します
@@ -64,7 +64,7 @@ https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
 ## 既知の制限
 
 - Continuation / impersonation / quiet生成ではtool callが使えないため、通常テキストへフォールバックします
-- 上流がtool_choiceの関数名指定を受けるかは経路依存です。拒否される場合は「いずれかのtoolを強制」へ落としてください
+- 上流がtool_choiceの関数名指定を受けるかは経路依存です。既定は「いずれかのtoolを強制」（required）です。関数名指定に切り替えて拒否される場合は、required に戻してください
 - 非ストリーミングでは、SillyTavernが返答メッセージを保存してMESSAGE_RECEIVEDを発火した後でしか納品callを捕捉できません。このため、MESSAGE_RECEIVEDやCHARACTER_MESSAGE_RENDEREDに反応する他の拡張は空テキストを受け取ります（ストリーミングでは起きません）
 - 後処理とAuto-swipeの判定には、SillyTavern本体のモジュール（`script.js` の `cleanUpMessage`、`power-user.js` の `generatedTextFiltered`）を読み込んで使います。読み込めない版では、その処理を飛ばしてそのまま書き戻します（コンソールに警告が出ます）
 - 1回の返答で `write_reply` が複数回呼ばれた場合は、空行で連結して1つの返答にします

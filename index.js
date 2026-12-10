@@ -28,14 +28,14 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.3.0';
+const EXTENSION_VERSION = '0.3.1';
 
 const defaultSettings = {
     enabled: true,
     toolName: 'write_reply',
-    // 'function' = force the named function, 'required' = force any tool,
-    // 'auto' = let the model decide (no forcing).
-    forceMode: 'function',
+    // 'required' = force any tool (default), 'function' = force the named
+    // function, 'auto' = let the model decide (no forcing).
+    forceMode: 'required',
     salvage: true,
     // Show the reply while it streams in (arguments that arrive as a
     // growing string only; Gemini sends them whole).
