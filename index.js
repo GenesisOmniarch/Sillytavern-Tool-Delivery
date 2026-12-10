@@ -30,8 +30,8 @@ const defaultSettings = {
 // Per-generation delivery state. Reset on every real (non-dry, non-quiet)
 // generation start.
 const delivery = {
-    // Captured sources of our call: live streaming call objects (their
-    // arguments keep growing while the stream runs) or raw argument values.
+    // Captured sources of our call: live call objects (streaming arguments
+    // keep growing while the stream runs) or { raw } argument values.
     sources: [],
     applied: false,
     // Target message, identified by id and object reference so that a
@@ -62,33 +62,177 @@ function log(...args) {
     }
 }
 
-// Best-effort extraction of the `text` value from a possibly truncated
-// JSON arguments string. Returns null when nothing usable is found.
-function salvageText(rawArgs) {
-    if (typeof rawArgs !== 'string') {
-        return null;
-    }
-    try {
-        const parsed = JSON.parse(rawArgs);
-        if (typeof parsed?.text === 'string') {
-            return parsed.text;
+const SIMPLE_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+
+// Decodes a JSON string body starting at `start` (just after the opening
+// quote). Stops at the closing quote or at the end of input. An escape cut
+// off by truncation (a lone backslash, an incomplete \uXXXX, or a high
+// surrogate without its pair) is dropped rather than guessed.
+function readJsonString(src, start) {
+    let out = '';
+    let i = start;
+    while (i < src.length) {
+        const ch = src[i];
+        if (ch === '"') {
+            return { value: out, end: i + 1, complete: true };
         }
-    } catch {
-        // fall through to partial extraction
+        if (ch !== '\\') {
+            out += ch;
+            i++;
+            continue;
+        }
+        if (i + 1 >= src.length) {
+            break; // lone backslash at the cut
+        }
+        const esc = src[i + 1];
+        if (esc in SIMPLE_ESCAPES) {
+            out += SIMPLE_ESCAPES[esc];
+            i += 2;
+            continue;
+        }
+        if (esc === 'u') {
+            const hex = src.slice(i + 2, i + 6);
+            if (hex.length < 4) {
+                break; // incomplete \u escape at the cut
+            }
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+                out += String.fromCharCode(parseInt(hex, 16));
+                i += 6;
+                continue;
+            }
+        }
+        // Invalid escape: keep the character as written.
+        out += esc;
+        i += 2;
     }
-    const match = rawArgs.match(/"text"\s*:\s*"((?:\\.|[^"\\])*)"?/s);
-    if (!match) {
+    // Truncated: drop a dangling high surrogate.
+    if (/[\uD800-\uDBFF]$/.test(out)) {
+        out = out.slice(0, -1);
+    }
+    return { value: out, end: src.length, complete: false };
+}
+
+function skipWhitespace(src, i) {
+    while (i < src.length && /\s/.test(src[i])) {
+        i++;
+    }
+    return i;
+}
+
+// Skips one JSON value starting at i. Returns the index after it, or -1
+// when the input ends first.
+function skipJsonValue(src, i) {
+    if (src[i] === '"') {
+        const str = readJsonString(src, i + 1);
+        return str.complete ? str.end : -1;
+    }
+    if (src[i] === '{' || src[i] === '[') {
+        let depth = 0;
+        while (i < src.length) {
+            const ch = src[i];
+            if (ch === '"') {
+                const str = readJsonString(src, i + 1);
+                if (!str.complete) {
+                    return -1;
+                }
+                i = str.end;
+                continue;
+            }
+            if (ch === '{' || ch === '[') {
+                depth++;
+            } else if (ch === '}' || ch === ']') {
+                depth--;
+                if (depth === 0) {
+                    return i + 1;
+                }
+            }
+            i++;
+        }
+        return -1;
+    }
+    // Number, true, false, null
+    while (i < src.length && !/[,}\]\s]/.test(src[i])) {
+        i++;
+    }
+    return i < src.length ? i : -1;
+}
+
+// Finds the top-level "text" string in a possibly truncated JSON object.
+// Keys of nested objects are never mistaken for it.
+function scanTopLevelText(src) {
+    let i = src.indexOf('{');
+    if (i < 0) {
+        return null;
+    }
+    i++;
+    while (i < src.length) {
+        i = skipWhitespace(src, i);
+        if (src[i] === ',') {
+            i++;
+            continue;
+        }
+        if (src[i] !== '"') {
+            return null; // end of object, or not JSON we understand
+        }
+        const key = readJsonString(src, i + 1);
+        if (!key.complete) {
+            return null;
+        }
+        i = skipWhitespace(src, key.end);
+        if (src[i] !== ':') {
+            return null;
+        }
+        i = skipWhitespace(src, i + 1);
+        if (key.value === 'text') {
+            return src[i] === '"' ? readJsonString(src, i + 1) : null;
+        }
+        i = skipJsonValue(src, i);
+        if (i < 0) {
+            return null;
+        }
+    }
+    return null;
+}
+
+// Extracts the reply from the delivery call's raw arguments.
+// Returns { text, complete } or null when nothing usable is found.
+// complete=false means the arguments were truncated and the text was
+// salvaged up to the cut.
+function parseDeliveryArgs(rawArgs, { allowSalvage = true } = {}) {
+    let raw = rawArgs;
+    if (raw && typeof raw === 'object') {
+        return typeof raw.text === 'string' ? { text: raw.text, complete: true } : null;
+    }
+    if (typeof raw !== 'string' || raw.trim() === '') {
         return null;
     }
     try {
-        return JSON.parse(`"${match[1]}"`);
+        let parsed = JSON.parse(raw);
+        // Some gateways double-encode the arguments.
+        if (typeof parsed === 'string') {
+            raw = parsed;
+            parsed = JSON.parse(parsed);
+        }
+        if (typeof parsed?.text === 'string') {
+            return { text: parsed.text, complete: true };
+        }
+        return null; // valid JSON without a text string: nothing to salvage
     } catch {
-        return match[1]
-            .replace(/\\n/g, '\n')
-            .replace(/\\t/g, '\t')
-            .replace(/\\"/g, '"')
-            .replace(/\\\\/g, '\\');
+        // truncated or malformed: fall through to the scanner
     }
+    if (!allowSalvage) {
+        return null;
+    }
+    const found = scanTopLevelText(raw);
+    if (!found) {
+        return null;
+    }
+    return { text: found.value, complete: found.complete };
+}
+
+// String-only convenience wrapper (salvage always on).
+function salvageText(rawArgs) {
+    return parseDeliveryArgs(rawArgs)?.text ?? null;
 }
 
 function resetDelivery() {
@@ -107,16 +251,21 @@ function isDeliveryCall(call) {
     return getCallName(call) === getSettings().toolName;
 }
 
-// Raw arguments of a captured source, as a string.
+// Raw arguments of a captured source, untouched: a string (possibly
+// truncated JSON) or an already-parsed object. Never parsed here, so a
+// truncated string reaches the salvage step intact.
 function getRawArgs(source) {
-    const raw = source?.function?.arguments ?? source?.arguments ?? source;
-    if (typeof raw === 'string') {
-        return raw;
+    if (source && Object.hasOwn(source, 'raw')) {
+        return source.raw;
     }
-    if (raw && typeof raw === 'object') {
-        return JSON.stringify(raw);
+    if (source?.function && 'arguments' in source.function) {
+        return source.function.arguments;
     }
-    return '';
+    // Claude-style streaming keeps the raw JSON here until it parses.
+    if (typeof source?.__input_json_delta === 'string') {
+        return source.__input_json_delta;
+    }
+    return source?.input ?? source?.args ?? source?.arguments ?? '';
 }
 
 function addSource(source) {
@@ -128,10 +277,14 @@ function addSource(source) {
 // Captured reply text, or null when nothing usable was captured.
 function getCapturedText() {
     const parts = [];
+    const allowSalvage = getSettings().salvage !== false;
     for (const source of delivery.sources) {
-        const text = salvageText(getRawArgs(source));
-        if (typeof text === 'string' && text.length > 0) {
-            parts.push(text);
+        const result = parseDeliveryArgs(getRawArgs(source), { allowSalvage });
+        if (result && result.text.length > 0) {
+            if (!result.complete) {
+                log('arguments were truncated; salvaged length', result.text.length);
+            }
+            parts.push(result.text);
         }
     }
     if (delivery.sources.length > 1) {
@@ -270,7 +423,7 @@ function captureFromResponseData(data) {
     if (Array.isArray(data?.responseContent?.parts)) {
         data.responseContent.parts = data.responseContent.parts.filter((part) => {
             if (part?.functionCall && isDeliveryCall(part.functionCall)) {
-                addSource(part.functionCall.args ?? '');
+                addSource({ raw: part.functionCall.args ?? '' });
                 captured = true;
                 return false;
             }
@@ -282,7 +435,7 @@ function captureFromResponseData(data) {
     if (Array.isArray(data?.content)) {
         data.content = data.content.filter((block) => {
             if (block?.type === 'tool_use' && isDeliveryCall(block)) {
-                addSource(block.input ?? '');
+                addSource({ raw: block.input ?? '' });
                 captured = true;
                 return false;
             }
@@ -376,7 +529,7 @@ function registerDeliveryTool() {
             // not run. SillyTavern may already have deleted the empty reply
             // message here, and it stops the generation right after this
             // stealth call, so no target message will arrive any more.
-            addSource(args ?? '');
+            addSource({ raw: args ?? '' });
             await tryDeliver({ allowNew: true });
             return '';
         },
