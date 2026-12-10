@@ -1,5 +1,5 @@
 {
-    "display_name": "Tool Delivery (Anti-Truncation)",
+    "display_name": "Sillytavern-tool-delivery-extension",
     "loading_order": 100,
     "requires": [],
     "optional": [],
@@ -7,6 +7,6 @@
     "css": "style.css",
     "author": "GenesisOmniarch",
     "version": "0.1.0",
-    "homePage": "",
+    "homePage": "https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension",
     "auto_update": true
 }

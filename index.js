@@ -1,4 +1,4 @@
-// Tool Delivery (Anti-Truncation) for SillyTavern
+// Sillytavern-tool-delivery-extension
 // The model writes its whole reply into the `text` argument of the
 // `write_reply` function call. This extension captures that argument and
 // puts it back into the chat as ordinary message text, so history never
@@ -605,7 +605,7 @@ function addSettingsUi() {
     <div class="tool-delivery-settings">
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Tool Delivery (Anti-Truncation)</b>
+                <b>Sillytavern-tool-delivery-extension</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">

@@ -1,4 +1,4 @@
-# Tool Delivery（切断回避）拡張 仕様
+# Sillytavern-tool-delivery-extension 仕様
 
 ## 1. 方式の要点
 

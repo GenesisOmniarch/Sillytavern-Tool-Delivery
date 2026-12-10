@@ -1,10 +1,16 @@
-# Tool Delivery (Anti-Truncation) for SillyTavern
+# Sillytavern-tool-delivery-extension
 
 モデルに返答全文を `write_reply` 関数の `text` 引数へ書かせ、拡張がその引数を通常のメッセージ本文へ戻す方式のSillyTavern拡張です。履歴にはfunction callを残さず、変換後のテキストだけを残します。モデルがtoolを使わず通常テキストで書いた場合は、そのまま素通しします。
 
 ## インストール
 
-SillyTavernの Extensions → Install extension で、このリポジトリのURLを入力してください。
+リポジトリ: [Sillytavern-tool-delivery-extension](https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension)
+
+SillyTavernの Extensions → Install extension で、次のURLを入力してください（右上のボタンでコピーできます）。
+
+```text
+https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
+```
 
 ## 前提設定
 
