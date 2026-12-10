@@ -307,6 +307,12 @@ function rememberTarget(messageId) {
 function writeIntoMessage(messageId, message, text) {
     const ctx = getCtx();
     message.mes = text;
+    // Keep the active swipe in sync, otherwise switching swipes would bring
+    // back the empty text SillyTavern stored there.
+    if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id)
+        && message.swipe_id >= 0 && message.swipe_id < message.swipes.length) {
+        message.swipes[message.swipe_id] = text;
+    }
     if (typeof ctx.updateMessageBlock === 'function') {
         ctx.updateMessageBlock(messageId, message);
     }
