@@ -14,7 +14,7 @@ https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension
 
 ## 前提設定
 
-- SillyTavern 1.19.1 以降
+- SillyTavern 1.19.0 以降（1.19.0と1.19.1で、拡張が使う部分が同じであることを確認しています）
 - AI Response Configuration → Enable function calling: ON
 - API Connections → Prompt Post-Processing: None
 - 接続先: function calling に対応した Chat Completion の接続先（Google AI Studio / Vertex AI のGeminiを主な対象にしています）

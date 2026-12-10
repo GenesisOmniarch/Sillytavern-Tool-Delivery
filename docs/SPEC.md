@@ -50,7 +50,7 @@
 - AI Response Configuration → Enable function calling: ON（必須。OFFだとtoolが登録されず、モデルは通常テキストで返す＝素通し）。
 - API Connections → Prompt Post-Processing: None。
 - Streaming: ON（Geminiでは必須に近い。失敗した呼び出しからの救済はストリーミング時だけ効く。11章）。
-- SillyTavern 1.19.1以降（manifestの `minimum_client_version`）。
+- SillyTavern 1.19.0以降（manifestの `minimum_client_version`）。拡張が依存する本体のファイル（`tool-calling.js`、`script.js`、`openai.js`、`st-context.js`、`power-user.js`、`eventemitter.js`、`extensions.js`、サーバーの `chat-completions.js`）は1.19.0と1.19.1で同一。
 
 ## 8. 失敗モードと対処
 
@@ -70,7 +70,7 @@
 
 拡張の「Enable tool delivery」をOFFにすれば、toolを登録せず何も変換しない状態に戻る。
 
-## 10. 拡張の捕捉点（SillyTavern 1.19.1で確認）
+## 10. 拡張の捕捉点（SillyTavern 1.19.0 / 1.19.1で確認）
 
 - **ストリーミング**: `ToolManager.parseToolCalls(toolCalls, parsed)` は戻り値を返さず、チャンクごとに `toolCalls` 配列を直接書き換えて断片を連結する（OpenAI互換経路ではここでJSON解釈はしない）。断片はindexで既存エントリへマージされ、関数名は最初の断片にしか来ない。そのため拡張は、本来の処理を影配列に対して走らせ、STの配列には納品call以外だけを載せ直す。STの配列から直接削除すると、次の断片で名前なしのcallが作り直されるため。
 - **Gemini（ストリーミング）**: 同じ `parseToolCalls` で、`MALFORMED_FUNCTION_CALL` で終わるチャンクの `finishMessage` も見る（11章）。
