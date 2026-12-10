@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.4.2';
+const EXTENSION_VERSION = '0.5.0';
 
 const defaultSettings = {
     enabled: true,
@@ -40,6 +40,12 @@ const defaultSettings = {
     // Show the reply while it streams in (arguments that arrive as a
     // growing string only; Gemini sends them whole).
     streamPreview: true,
+    // Verify & retry: when a forced request comes back without a call
+    // (plain text, empty or blocked), send it again before anything is
+    // shown, up to retryMax more times. For connections that drop the
+    // forcing setting (tool_choice / toolConfig).
+    retry: true,
+    retryMax: 3,
     debug: false,
 };
 
@@ -214,7 +220,7 @@ function getEnvironmentLines() {
     const lines = [
         `Tool Delivery ${EXTENSION_VERSION}`,
         `SillyTavern ${getClientVersion() ?? 'unknown'}`,
-        `settings: enabled=${settings.enabled}, mode=${settings.forceMode}, salvage=${settings.salvage}, preview=${settings.streamPreview}, debug=${settings.debug}`,
+        `settings: enabled=${settings.enabled}, mode=${settings.forceMode}, salvage=${settings.salvage}, preview=${settings.streamPreview}, debug=${settings.debug}, retry=${settings.retry} (max ${getRetryLimit()})`,
         `ToolManager hooks: ${installedHooks.length ? installedHooks.join(', ') : 'none (fallback: tool action)'}`,
         `SillyTavern modules: clean-up=${stModules.cleanUpMessage ? 'yes' : 'no'}, auto-swipe check=${stModules.generatedTextFiltered ? 'yes' : 'no'}`,
         `requests from other extensions: ${requestHookInstalled ? `yes (streaming ${canStreamExternal() ? 'yes' : 'no'})` : 'no'}`,
@@ -1843,6 +1849,286 @@ function exposePublicApi() {
     });
 }
 
+// ---- Verify & retry -----------------------------------------------------------
+// Some connections (relays such as Kie.ai) drop tool_choice / toolConfig, so
+// a "forced" call is up to the model. When a request that carries
+// write_reply comes back without a call, it is sent again before
+// SillyTavern (or the calling extension) reads anything, up to retryMax
+// more times; the last attempt is passed on as it is.
+//
+// The hook is the global fetch, for POST requests to SillyTavern's Chat
+// Completion endpoint whose body carries write_reply: chat replies
+// (sendOpenAIRequest), ChatCompletionService requests and this extension's
+// own requests for other extensions all go through it.
+//   Non-streaming: the response is read whole and checked for a call.
+//   Streaming: events are held back until the first one that decides:
+//     a tool call -> the held events and the rest of the stream are passed on;
+//     visible text, an error event, or the end without a call -> the
+//     attempt is cancelled at once (no more output is generated for it)
+//     and the request is sent again.
+// Reasoning (thoughts) never decides. Responses with an HTTP 4xx status
+// (bad request, key, quota) are passed on, never retried.
+const CHAT_COMPLETION_GENERATE_PATH = '/api/backends/chat-completions/generate';
+let retryCounter = 0;
+
+function getRetryLimit() {
+    const value = Number(getSettings().retryMax);
+    return Number.isFinite(value) ? Math.min(Math.max(Math.round(value), 1), 10) : 3;
+}
+
+// The request a retry applies to, or null to send it untouched.
+function getRetryRequest(input, init) {
+    const settings = getSettings();
+    if (!settings.enabled || !settings.retry || settings.forceMode === 'auto') {
+        return null;
+    }
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+    if (typeof url !== 'string' || !url.includes(CHAT_COMPLETION_GENERATE_PATH) || typeof init?.body !== 'string') {
+        return null;
+    }
+    if (String(init.method ?? 'GET').toUpperCase() !== 'POST') {
+        return null;
+    }
+    let body;
+    try {
+        body = JSON.parse(init.body);
+    } catch {
+        return null;
+    }
+    const toolNames = Array.isArray(body?.tools) ? body.tools.map(tool => tool?.function?.name) : [];
+    if (!toolNames.includes(settings.toolName)) {
+        return null;
+    }
+    return { stream: !!body.stream, source: String(body.chat_completion_source ?? 'unknown') };
+}
+
+// What one parsed event (or a whole non-streamed response) shows:
+// 'call', 'text', 'error' or null (nothing decisive yet).
+function classifyResponseEvent(parsed) {
+    if (!parsed || typeof parsed !== 'object') {
+        return null;
+    }
+    if (parsed.error) {
+        return 'error';
+    }
+    const hasText = value => typeof value === 'string' && value.trim() !== '';
+    // OpenAI-compatible
+    if (Array.isArray(parsed.choices)) {
+        const choice = parsed.choices.find(c => (c?.index ?? 0) === 0);
+        const toolCalls = choice?.delta?.tool_calls ?? choice?.message?.tool_calls;
+        if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+            return 'call';
+        }
+        if (hasText(choice?.delta?.content) || hasText(choice?.message?.content)) {
+            return 'text';
+        }
+    }
+    // Claude
+    if (parsed.content_block?.type === 'tool_use') {
+        return 'call';
+    }
+    if ((parsed.content_block?.type === 'text' && hasText(parsed.content_block.text))
+        || (parsed.delta?.type === 'text_delta' && hasText(parsed.delta.text))) {
+        return 'text';
+    }
+    // Cohere
+    if (parsed.type === 'tool-call-start') {
+        return 'call';
+    }
+    if (parsed.type === 'content-delta' && hasText(parsed.delta?.message?.content?.text)) {
+        return 'text';
+    }
+    // Gemini
+    if (Array.isArray(parsed.candidates)) {
+        const candidate = parsed.candidates[0];
+        const parts = candidate?.content?.parts ?? [];
+        if (parts.some(part => part?.functionCall)) {
+            return 'call';
+        }
+        // A failed call of ours is salvaged from finishMessage.
+        if (candidate?.finishReason === 'MALFORMED_FUNCTION_CALL' && String(candidate.finishMessage ?? '').includes(getSettings().toolName)) {
+            return 'call';
+        }
+        if (parts.some(part => !part?.thought && hasText(part?.text))) {
+            return 'text';
+        }
+    }
+    return null;
+}
+
+function classifySseEvent(eventText) {
+    const data = eventText.split(/\r?\n/)
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).replace(/^ /, ''))
+        .join('\n')
+        .trim();
+    if (data === '' || data === '[DONE]') {
+        return null;
+    }
+    try {
+        return classifyResponseEvent(JSON.parse(data));
+    } catch {
+        return null;
+    }
+}
+
+function copyResponse(response, body) {
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+// Reads a streamed response until an event decides. Returns
+// { verdict, response } where response (for 'call') replays the held
+// bytes and then the rest of the stream.
+async function checkStreamedResponse(response) {
+    if (!response.body) {
+        return { verdict: 'end' };
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const held = [];
+    let pending = '';
+    let verdict = null;
+    while (!verdict) {
+        const { done, value } = await reader.read();
+        if (done) {
+            verdict = classifySseEvent(pending + decoder.decode()) ?? 'end';
+            break;
+        }
+        held.push(value);
+        pending += decoder.decode(value, { stream: true });
+        const events = pending.split(/\r?\n\r?\n/);
+        pending = events.pop();
+        for (const event of events) {
+            verdict = classifySseEvent(event);
+            if (verdict) {
+                break;
+            }
+        }
+    }
+    if (verdict !== 'call') {
+        reader.cancel().catch(() => {});
+        return { verdict };
+    }
+    let next = 0;
+    const body = new ReadableStream({
+        async pull(controller) {
+            if (next < held.length) {
+                controller.enqueue(held[next++]);
+                return;
+            }
+            try {
+                const { done, value } = await reader.read();
+                if (done) {
+                    controller.close();
+                } else {
+                    controller.enqueue(value);
+                }
+            } catch (error) {
+                controller.error(error);
+            }
+        },
+        cancel(reason) {
+            return reader.cancel(reason);
+        },
+    }, { highWaterMark: 0 });
+    return { verdict, response: copyResponse(response, body) };
+}
+
+async function checkJsonResponse(response) {
+    const raw = await response.text();
+    let data;
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        return { verdict: 'not JSON' };
+    }
+    let calls = 0;
+    // A copy: stripDeliveryCalls removes what it finds.
+    stripDeliveryCalls(JSON.parse(raw), { onCapture: () => { calls++; }, onOther: () => { calls++; } });
+    if (calls > 0) {
+        return { verdict: 'call', response: copyResponse(response, raw) };
+    }
+    return { verdict: classifyResponseEvent(data) ?? 'end' };
+}
+
+const RETRY_REASONS = {
+    text: 'plain text instead of a call',
+    end: 'no call (empty or blocked)',
+    error: 'error instead of a call',
+    'not JSON': 'unreadable response',
+};
+
+async function fetchWithRetry(originalFetch, input, init, request) {
+    const limit = getRetryLimit();
+    const label = `retry check #${++retryCounter}`;
+    const outer = init.signal ?? null;
+    for (let attempt = 0; ; attempt++) {
+        if (outer?.aborted) {
+            throw outer.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+        }
+        const controller = new AbortController();
+        const onAbort = () => controller.abort(outer.reason);
+        outer?.addEventListener('abort', onAbort, { once: true });
+        const response = await originalFetch.call(globalThis, input, { ...init, signal: controller.signal });
+        if (attempt >= limit) {
+            logSummary(`${label}: no write_reply call after ${limit} retries; the last response is passed on as it is`);
+            return response;
+        }
+        if (!response.ok && response.status < 500) {
+            log(`${label}: HTTP ${response.status}, passed on (not retried)`);
+            return response;
+        }
+        let result;
+        try {
+            result = !response.ok
+                ? { verdict: `HTTP ${response.status}` }
+                : request.stream ? await checkStreamedResponse(response) : await checkJsonResponse(response);
+        } catch (error) {
+            if (outer?.aborted) {
+                throw error;
+            }
+            result = { verdict: 'connection error' };
+        }
+        if (result.verdict === 'call') {
+            if (attempt > 0) {
+                logSummary(`${label}: write_reply call came on attempt ${attempt + 1} (${request.source}, ${request.stream ? 'streaming' : 'non-streaming'})`);
+            } else {
+                log(`${label}: write_reply call came on the first attempt`);
+            }
+            return result.response;
+        }
+        outer?.removeEventListener('abort', onAbort);
+        controller.abort();
+        const reason = RETRY_REASONS[result.verdict] ?? result.verdict;
+        logSummary(`${label}: ${reason} (${request.source}); sending again (${attempt + 1}/${limit})`);
+        globalThis.toastr?.info?.(getUiText().retryToast(attempt + 1, limit));
+    }
+}
+
+function installFetchRetry() {
+    const originalFetch = globalThis.fetch;
+    if (typeof originalFetch !== 'function') {
+        warn('fetch is not available; verify & retry is off');
+        return;
+    }
+    if (originalFetch.__toolDeliveryRetry) {
+        return;
+    }
+    const wrapped = function (input, init) {
+        let request = null;
+        try {
+            request = getRetryRequest(input, init);
+        } catch (error) {
+            logError('retry check failed; request sent as it is', error);
+        }
+        return request
+            ? fetchWithRetry(originalFetch, input, init, request)
+            : originalFetch.call(globalThis, input, init);
+    };
+    wrapped.__toolDeliveryRetry = true;
+    globalThis.fetch = wrapped;
+}
+
 const UI_TEXT = {
     en: {
         enabled: 'Enable Tool Delivery',
@@ -1852,6 +2138,9 @@ const UI_TEXT = {
         forceAuto: 'Auto (no forcing)',
         salvage: 'Salvage cut-off replies',
         streamPreview: 'Show the reply while streaming',
+        retry: 'Resend when no call comes back (verify & retry)',
+        retryMax: 'Max resends',
+        retryToast: (n, max) => `No write_reply call came back. Sending again (${n}/${max})`,
         debug: 'Debug logging (never logs message bodies)',
         note: 'Requires function calling enabled and Prompt Post-Processing set to None. With Gemini, keep streaming on: a failed (malformed) call can only be salvaged while streaming.',
         logTitle: 'Debug log (newest at the bottom). No message text and no preset values are recorded.',
@@ -1869,6 +2158,9 @@ const UI_TEXT = {
         forceAuto: '自動（強制しない）',
         salvage: '途中で切れた返答を救済する',
         streamPreview: 'ストリーミング中に本文を表示する',
+        retry: '呼び出しが返らなければ送り直す（確認・やり直し）',
+        retryMax: '送り直す上限回数',
+        retryToast: (n, max) => `write_replyの呼び出しが返らなかったため、送り直しています（${n}/${max}）`,
         debug: 'デバッグログ（本文は記録しません）',
         note: 'Function callingを有効にし、Prompt Post-ProcessingをNoneにしてください。Geminiではストリーミングを有効にしてください。失敗した（不正な形式の）呼び出しから救済できるのはストリーミング時だけです。',
         logTitle: 'デバッグログ（下が新しい）。本文とプリセットの値は記録しません。',
@@ -1906,7 +2198,9 @@ function addSettingsUi() {
                     <option value="function" ${settings.forceMode === 'function' ? 'selected' : ''}>${text.forceFunction}</option>
                     <option value="required" ${settings.forceMode === 'required' ? 'selected' : ''}>${text.forceRequired}</option>
                     <option value="auto" ${settings.forceMode === 'auto' ? 'selected' : ''}>${text.forceAuto}</option>
-                </select>${checkbox('salvage', text.salvage)}${checkbox('streamPreview', text.streamPreview)}${checkbox('debug', text.debug)}
+                </select>${checkbox('salvage', text.salvage)}${checkbox('streamPreview', text.streamPreview)}${checkbox('retry', text.retry)}
+                <label for="tool_delivery_retry_max">${text.retryMax}</label>
+                <input type="number" id="tool_delivery_retry_max" class="text_pole" min="1" max="10" step="1" value="${getRetryLimit()}">${checkbox('debug', text.debug)}
                 <div id="tool_delivery_log_panel" class="tool-delivery-log-panel"${settings.debug || logEntries.length ? '' : ' style="display: none;"'}>
                     <small>${text.logTitle}</small>
                     <select id="tool_delivery_log_filter" class="text_pole">
@@ -1925,7 +2219,7 @@ function addSettingsUi() {
     </div>`;
     $('#extensions_settings2').append(html);
 
-    for (const key of ['enabled', 'salvage', 'streamPreview', 'debug']) {
+    for (const key of ['enabled', 'salvage', 'streamPreview', 'retry', 'debug']) {
         $(`#tool_delivery_${key}`).on('change', function () {
             settings[key] = !!$(this).prop('checked');
             getCtx().saveSettingsDebounced();
@@ -1950,6 +2244,12 @@ function addSettingsUi() {
         settings.forceMode = String($(this).val());
         getCtx().saveSettingsDebounced();
     });
+    $('#tool_delivery_retry_max').on('change', function () {
+        settings.retryMax = Number($(this).val());
+        settings.retryMax = getRetryLimit();
+        $(this).val(settings.retryMax);
+        getCtx().saveSettingsDebounced();
+    });
 }
 
 jQuery(async () => {
@@ -1960,6 +2260,7 @@ jQuery(async () => {
     registerDeliveryTool();
     installToolManagerOverrides();
     installRequestServiceOverride();
+    installFetchRetry();
     exposePublicApi();
 
     const eventTypes = ctx.eventTypes ?? {};

@@ -262,13 +262,19 @@ export async function createSillyTavern({ exposeToolManager = true, exposeServic
     // (streaming; STREAM_ERROR cuts the connection).
     const oai_settings = { function_calling: true, chat_completion_source: 'openai', custom_prompt_post_processing: '', ...chatCompletionSettings };
     let serverReply = null;
+    // Replies for the next requests, one each (then serverReply).
+    const replyQueue = [];
     const serverRequests = [];
+    // Chunks the server streamed, per streamed response.
+    const servedChunks = [];
 
     function sseResponse(chunks) {
         const encoder = new TextEncoder();
         // One chunk per read, so that a cut connection fails after the
         // chunks before it were read (like a real stream).
         let next = 0;
+        const served = [];
+        servedChunks.push(served);
         const body = new ReadableStream({
             pull(controller) {
                 if (next >= chunks.length) {
@@ -281,6 +287,7 @@ export async function createSillyTavern({ exposeToolManager = true, exposeServic
                     controller.error(new Error('network error'));
                     return;
                 }
+                served.push(chunk);
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
             },
         }, { highWaterMark: 0 });
@@ -290,15 +297,44 @@ export async function createSillyTavern({ exposeToolManager = true, exposeServic
     async function serverFetch(url, init) {
         const body = JSON.parse(init.body);
         serverRequests.push({ url, body });
-        if (body.stream) return sseResponse(serverReply ?? []);
-        return new Response(JSON.stringify(serverReply ?? {}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (init.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+        const reply = replyQueue.length ? replyQueue.shift() : serverReply;
+        if (reply && reply.httpStatus) {
+            return new Response(JSON.stringify(reply.body ?? {}), { status: reply.httpStatus, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.stream) return sseResponse(reply ?? []);
+        return new Response(JSON.stringify(reply ?? {}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+
+    // Reads a streamed response into parsed chunks (like SillyTavern's reader).
+    async function readChunks(response) {
+        const eventStream = new EventSourceStream();
+        response.body.pipeThrough(eventStream);
+        const reader = eventStream.readable.getReader();
+        const chunks = [];
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done || value.data === '[DONE]') return chunks;
+            chunks.push(JSON.parse(value.data));
+        }
+    }
+
+    // A chat request through the (possibly wrapped) global fetch, as
+    // sendOpenAIRequest sends it.
+    async function fetchChatReply(signal) {
+        return globalThis.fetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            body: JSON.stringify(lastRequest),
+            headers: { 'Content-Type': 'application/json' },
+            signal,
+        });
     }
 
     const ChatCompletionService = {
         TYPE: 'openai',
         // Like ChatCompletionService.sendRequest in 1.19.1.
         async sendRequest(data, extractData = true, signal = null) {
-            const response = await serverFetch('/api/backends/chat-completions/generate', { body: JSON.stringify(data), signal });
+            const response = await globalThis.fetch('/api/backends/chat-completions/generate', { method: 'POST', body: JSON.stringify(data), signal });
             if (!data.stream) {
                 const json = await response.json();
                 if (!response.ok || json.error) throw new Error(String(json.error?.message || 'Response not OK'));
@@ -406,6 +442,7 @@ return {
     flushSummary: typeof flushSummary === 'function' ? flushSummary : undefined,
     getEnvironmentLines: typeof getEnvironmentLines === 'function' ? getEnvironmentLines : undefined,
     EXTENSION_VERSION: typeof EXTENSION_VERSION === 'string' ? EXTENSION_VERSION : undefined,
+    classifySseEvent: typeof classifySseEvent === 'function' ? classifySseEvent : undefined,
 };`);
     // The extension sends streamed requests with fetch.
     globalThis.fetch = serverFetch;
@@ -443,8 +480,9 @@ return {
     // Streaming Chat Completion generation. `chunks` are parsed SSE objects;
     // STREAM_ERROR makes the reader throw (connection cut).
     // `chunkDelayMs` waits between chunks, like a real stream.
-    async function generateStreaming(type, chunks, { stopAfter = false, chunkDelayMs = 0 } = {}) {
+    async function generateStreaming(type, chunks, { stopAfter = false, chunkDelayMs = 0, viaFetch = false } = {}) {
         await startRequest(type, true);
+        if (viaFetch) chunks = await readChunks(await fetchChatReply());
         // onStartStreaming -> saveReply(fromStreaming) with '...'
         if (type === 'swipe') {
             const last = chat[chat.length - 1];
@@ -495,8 +533,9 @@ return {
     }
 
     // Non-streaming Chat Completion generation with a full response object.
-    async function generateNonStreaming(type, data) {
+    async function generateNonStreaming(type, data, { viaFetch = false } = {}) {
         await startRequest(type, false);
+        if (viaFetch) data = await (await fetchChatReply()).json();
         if (type === 'swipe') {
             const last = chat[chat.length - 1];
             last.swipes.push('');
@@ -545,6 +584,9 @@ return {
         chatCompletionSettings: oai_settings,
         serverRequests,
         setServerReply: (reply) => { serverReply = reply; },
+        queueServerReplies: (...replies) => { replyQueue.push(...replies); },
+        servedChunks,
+        fetchChatReply,
         useFetch: () => { globalThis.fetch = serverFetch; },
         addUserMessage,
         addCharMessage,

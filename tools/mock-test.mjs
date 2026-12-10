@@ -955,6 +955,157 @@ await test('extension requests / debug log holds no reply text', async () => {
     }
 });
 
+// ---- Verify & retry ---------------------------------------------------------
+
+function lastChar(st) {
+    return st.chat.filter(m => !m.is_user).at(-1);
+}
+
+await test('retry / streaming chat: plain text is not shown, the call on the next attempt is', async () => {
+    const st = await freshChat();
+    st.queueServerReplies(contentStream('plain text that would be blocked'), toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 2);
+    assert.equal(lastChar(st).mes, REPLY);
+    assertCleanHistory(st, 2);
+    assertUserIntact(st);
+});
+
+await test('retry / streaming: the first attempt is cut off at the first text', async () => {
+    const st = await freshChat();
+    st.queueServerReplies(contentStream('x'.repeat(200), 5), toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.ok(st.servedChunks[0].length < 5, `served ${st.servedChunks[0].length} chunks of the plain attempt`);
+});
+
+await test('retry / non-streaming chat', async () => {
+    const st = await freshChat();
+    st.queueServerReplies(contentResponse('plain'), toolCallResponse(toolArgs(REPLY)));
+    await st.generateNonStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 2);
+    assert.equal(lastChar(st).mes, REPLY);
+});
+
+await test('retry / empty (blocked) and error replies are retried', async () => {
+    const st = await freshChat();
+    st.queueServerReplies([], [{ error: { message: 'blocked' } }], { httpStatus: 503 }, toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 4);
+    assert.equal(lastChar(st).mes, REPLY);
+    const ns = await freshChat();
+    ns.queueServerReplies({ choices: [{ index: 0, finish_reason: 'content_filter', message: { role: 'assistant', content: '' } }] }, { code: 500, msg: 'Server exception' }, toolCallResponse(toolArgs(REPLY)));
+    await ns.generateNonStreaming('normal', null, { viaFetch: true });
+    await ns.settle();
+    assert.equal(ns.serverRequests.length, 3);
+    assert.equal(lastChar(ns).mes, REPLY);
+});
+
+await test('retry / gives up after the limit and passes the last reply on', async () => {
+    const st = await freshChat({ settings: { retryMax: 2 } });
+    st.setServerReply(contentStream('plain text'));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 3, 'first attempt + 2 resends');
+    assert.equal(lastChar(st).mes, 'plain text');
+});
+
+await test('retry / a 4xx error is not retried', async () => {
+    const st = await freshChat();
+    st.queueServerReplies({ httpStatus: 401, body: { error: { message: 'bad key' } } }, toolCallResponse(toolArgs(REPLY)));
+    const response = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false).catch(e => e);
+    assert.ok(response instanceof Error);
+    assert.equal(st.serverRequests.length, 1);
+});
+
+await test('retry / off: setting off, Auto mode, or no write_reply in the request', async () => {
+    for (const settings of [{ retry: false }, { forceMode: 'auto' }]) {
+        const st = await freshChat({ settings });
+        st.queueServerReplies(contentStream('plain'), toolCallStream(toolArgs(REPLY)));
+        await st.generateStreaming('normal', null, { viaFetch: true });
+        await st.settle();
+        assert.equal(st.serverRequests.length, 1, JSON.stringify(settings));
+        assert.equal(lastChar(st).mes, 'plain');
+    }
+    const st = await freshChat();
+    st.queueServerReplies(contentStream('continued'), toolCallStream(toolArgs(REPLY)));
+    st.addCharMessage('start');
+    await st.generateStreaming('continue', null, { viaFetch: true });
+    assert.equal(st.serverRequests.length, 1, 'continue carries no tools');
+});
+
+await test('retry / reasoning does not count as text', async () => {
+    const st = await freshChat();
+    const thinking = { choices: [{ index: 0, delta: { reasoning_content: 'thinking about it' } }] };
+    st.queueServerReplies([thinking, ...toolCallStream(toolArgs(REPLY))]);
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 1);
+    assert.equal(lastChar(st).mes, REPLY);
+    const gemini = await geminiChat();
+    gemini.addUserMessage(USER_TEXT);
+    gemini.queueServerReplies([{ candidates: [{ content: { role: 'model', parts: [{ text: 'a thought', thought: true }] } }] }, ...geminiToolCallStream(REPLY)]);
+    await gemini.generateStreaming('normal', null, { viaFetch: true });
+    await gemini.settle();
+    assert.equal(gemini.serverRequests.length, 1);
+    assert.equal(lastChar(gemini).mes, REPLY);
+});
+
+await test('retry / Gemini, Claude, Cohere calls pass on the first attempt', async () => {
+    const st = await createSillyTavern();
+    for (const [source, chunks] of [
+        ['makersuite', geminiToolCallStream(REPLY)],
+        ['claude', claudeToolCallStream(toolArgs(REPLY))],
+        ['cohere', cohereToolCallStream(toolArgs(REPLY))],
+    ]) {
+        const before = st.serverRequests.length;
+        st.setServerReply(chunks);
+        const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: source, model: source === 'claude' ? 'claude-3-5-sonnet' : 'm', stream: true }, false));
+        assert.equal(texts.at(-1), REPLY, source);
+        assert.equal(st.serverRequests.length - before, 1, `${source}: no resend`);
+    }
+});
+
+await test('retry / requests from other extensions are retried too', async () => {
+    const st = await createSillyTavern();
+    st.queueServerReplies(geminiTextStream('plain'), geminiToolCallStream(REPLY));
+    const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'makersuite', stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+    assert.ok(!texts.includes('plain'));
+    assert.equal(st.serverRequests.length, 2);
+    st.queueServerReplies(contentResponse('plain'), toolCallResponse(toolArgs(REPLY)));
+    const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.equal(data.choices[0].message.content, REPLY);
+});
+
+await test('retry / Stop while waiting ends the request without resending', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(contentStream('plain text'));
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(globalThis.fetch('/api/backends/chat-completions/generate', {
+        method: 'POST', signal: controller.signal,
+        body: JSON.stringify({ ...BASE_REQUEST, stream: true, tools: [{ type: 'function', function: { name: 'write_reply' } }] }),
+    }));
+    assert.ok(st.serverRequests.length <= 1);
+});
+
+await test('retry / log: resends recorded without text', async () => {
+    const st = await freshChat({ settings: { debug: true } });
+    st.queueServerReplies(contentStream('SECRET PLAIN TEXT'), toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    st.internals.flushSummary();
+    const joined = st.internals.getLogEntries().join('\n');
+    assert.match(joined, /plain text instead of a call \(openai\); sending again \(1\/3\)/);
+    assert.match(joined, /write_reply call came on attempt 2/);
+    assert.ok(!joined.includes('SECRET PLAIN TEXT'));
+    assert.match(st.internals.getEnvironmentLines().join('\n'), /retry=true \(max 3\)/);
+});
+
 await test('version / EXTENSION_VERSION matches manifest.json', async () => {
     const st = await createSillyTavern();
     const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));

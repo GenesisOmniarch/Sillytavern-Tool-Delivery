@@ -125,3 +125,19 @@
 - **救済**: Salvage設定に従う（OFFなら切れた引数・失敗したGeminiの呼び出しから本文を取り出さない）。
 - **ログ**: `request from <caller> #<番号>` で、接続先・モデル・ストリーミングの有無・`tool_choice` と、結果（delivered／passed through など）と文字数だけを記録する。
 
+## 15. 確認・やり直し
+
+一部の中継サービス（Kie.aiのGemini。OpenAI形式・Gemini形式の窓口とも）は、`tool_choice` / `toolConfig` を上流に渡さない（Kie.aiのサポートが不具合として確認、パラメータ側の回避策なし）。toolは渡るため、呼び出すかどうかはモデル任せになる。そこでアプリケーション層で確認とやり直しを行う。
+
+- **捕捉点**: グローバルの `fetch` を差し替える。`POST /api/backends/chat-completions/generate` で、本文（JSON文字列）の `tools` に `write_reply` があるものだけが対象。チャットの返答（`sendOpenAIRequest`）、`ChatCompletionService.sendRequest`、14章の自前ストリーミングは、いずれもこのURLへ `fetch` で送るため、1か所で全部を扱える。対象外のリクエストは何も変えずに元の `fetch` へ渡す。
+- **条件**: 拡張が有効、`retry` がON、強制モードが `auto` 以外。
+- **非ストリーミング**: 応答を全部読み、`stripDeliveryCalls`（コピーに対して実行）で呼び出しの有無を見る。呼び出しがあれば、読んだ本文で `Response` を作り直して返す。
+- **ストリーミング**: SSEを読みながらイベントを保留し、最初に判断がつくイベントで決める。
+  - 呼び出し（OpenAI互換の `delta.tool_calls`、Claudeの `tool_use` ブロック、Cohereの `tool-call-start`、Geminiの `functionCall` パート、`write_reply` を含む `MALFORMED_FUNCTION_CALL`）→ 保留したバイト列を先に流し、残りを元のストリームから流す `Response` を返す。
+  - 見える本文（OpenAI互換の `delta.content`、Claudeの `text_delta`、Cohereの `content-delta`、Geminiの `thought` でない `text`）、エラーイベント、呼び出しなしの終了 → その試行を中断（`AbortController`）して送り直す。
+  - 推論（`reasoning_content`、Geminiの `thought` パート）、空の本文、使用量などは判断に使わない。
+- **上限**: `retryMax`（1〜10、既定3）回まで送り直す。最後の試行は確認せずにそのまま返す。
+- **HTTPエラー**: 4xxはそのまま返す（送り直さない）。5xxは送り直す。読み取り中の接続エラーも送り直す。
+- **中断**: 呼び出し元の `signal` を各試行の `AbortController` につなぐ。Stopで中断されたら送り直さずに中断を伝える。
+- **ログ**: 試行ごとに理由（`plain text instead of a call`、`no call (empty or blocked)` など）と回数、呼び出しが届いた試行の番号だけを記録する（本文は記録しない）。送り直すたびに `toastr.info` で通知する。
+
