@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.4.0';
+const EXTENSION_VERSION = '0.4.1';
 
 const defaultSettings = {
     enabled: true,
@@ -1592,7 +1592,7 @@ function putReplyText(data, text) {
     data.choices = [{ index: 0, message: { role: 'assistant', content: text } }];
 }
 
-function finishExternalResponse(data, extractData, label) {
+function finishExternalResponse(data, extractData, label, forced = false) {
     const sources = [];
     let format = null;
     if (data && typeof data === 'object') {
@@ -1607,22 +1607,24 @@ function finishExternalResponse(data, extractData, label) {
     } else {
         logSummary(`${label}: passed through (no write_reply call, non-streaming)`);
     }
+    const status = getDeliveryStatus({ text, kind }, sources, forced);
     if (data && typeof data === 'object') {
-        data.tool_delivery = { delivered: text !== null, kind: text !== null ? kind : null };
+        data.tool_delivery = status;
     }
     if (!extractData) {
         return data;
     }
     const ctx = getCtx();
     const content = text ?? (typeof ctx.extractMessageFromData === 'function' ? ctx.extractMessageFromData(data, 'openai') : '');
-    return { content, reasoning: getResponseReasoning(data) };
+    return { content, reasoning: getResponseReasoning(data), tool_delivery: status };
 }
 
 // Streamed tool calls of choice 0, as { name, args } by stream position.
 // Same formats SillyTavern's ToolManager.parseToolCalls reads: OpenAI-
-// compatible deltas (arguments concatenated), Claude tool_use blocks with
-// input_json_delta, Gemini functionCall parts (whole arguments). A Gemini
-// call that failed (MALFORMED_FUNCTION_CALL) is kept from finishMessage.
+// compatible deltas (arguments concatenated), Cohere tool-call events,
+// Claude tool_use blocks with input_json_delta, Gemini functionCall parts
+// (whole arguments). A Gemini call that failed (MALFORMED_FUNCTION_CALL) is
+// kept from finishMessage.
 function collectStreamedCalls(collected, parsed) {
     for (const choice of Array.isArray(parsed?.choices) ? parsed.choices : []) {
         const deltas = choice?.delta?.tool_calls;
@@ -1644,6 +1646,20 @@ function collectStreamedCalls(collected, parsed) {
                 entry.args = args;
             }
         });
+    }
+    const cohereCall = parsed?.delta?.message?.tool_calls;
+    if (typeof parsed?.type === 'string' && parsed.type.startsWith('tool-call-') && cohereCall && typeof cohereCall === 'object') {
+        const key = `cohere:${parsed.index ?? 0}`;
+        let entry = collected.calls.get(key);
+        if (!entry) {
+            entry = { name: null, args: '' };
+            collected.calls.set(key, entry);
+        }
+        entry.name = entry.name || cohereCall.function?.name || null;
+        const args = cohereCall.function?.arguments;
+        if (typeof args === 'string') {
+            entry.args += args;
+        }
     }
     if (parsed?.content_block?.type === 'tool_use') {
         collected.calls.set(`claude:${parsed.index ?? 0}`, { name: parsed.content_block.name ?? null, args: '', input: parsed.content_block.input });
@@ -1683,11 +1699,30 @@ function getStreamedSources(collected) {
     return sources;
 }
 
+// What a caller sees of the delivery: on every streamed chunk (toolDelivery)
+// and on a non-streamed response (tool_delivery).
+//   delivered: the text is the reply taken out of write_reply
+//   kind:      'complete', 'truncated' or 'malformed' (salvaged), else null
+//   seen:      a write_reply call came (it may have held no usable text)
+//   forced:    tool_choice forced a call
+function getDeliveryStatus(result, sources, forced) {
+    const delivered = result.text !== null;
+    return { delivered, kind: delivered ? result.kind : null, seen: sources.length > 0, forced };
+}
+
+function isForcedChoice(toolChoice) {
+    return toolChoice !== undefined && toolChoice !== null && toolChoice !== 'auto' && toolChoice !== 'none';
+}
+
 // Sends a marked streaming request and reads it the way
 // ChatCompletionService.sendRequest does (SillyTavern 1.19.1), yielding the
 // reply taken out of write_reply (or the plain text when the model wrote no
-// call).
+// call). When a call is forced, plain text the model writes before the call
+// is not passed on (callers append what they receive, so a switch from plain
+// text to the call's text would mix the two); it is given only at the end,
+// when no call came.
 async function sendExternalStream(request, signal, label) {
+    const forced = isForcedChoice(request.tool_choice);
     const response = await fetch(CHAT_COMPLETION_URL, {
         method: 'POST',
         headers: getCtx().getRequestHeaders(),
@@ -1713,11 +1748,11 @@ async function sendExternalStream(request, signal, label) {
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) {
-                    return;
+                    break;
                 }
                 const rawData = value.data;
                 if (rawData === '[DONE]') {
-                    return;
+                    break;
                 }
                 streamModules.tryParseStreamingError(response, rawData, { quiet: true });
                 const parsed = JSON.parse(rawData);
@@ -1732,11 +1767,15 @@ async function sendExternalStream(request, signal, label) {
                 sources = getStreamedSources(collected);
                 result = combineSources(sources, { allowSalvage: getSettings().salvage !== false });
                 yield {
-                    text: result.text ?? plain,
+                    text: result.text ?? (forced ? '' : plain),
                     swipes: [],
                     state,
-                    toolDelivery: { delivered: result.text !== null, kind: result.text !== null ? result.kind : null },
+                    toolDelivery: getDeliveryStatus(result, sources, forced),
                 };
+            }
+            if (forced && result.text === null && sources.length === 0 && plain !== '') {
+                // A forced call never came: the model's plain text is the reply.
+                yield { text: plain, swipes: [], state, toolDelivery: getDeliveryStatus(result, sources, forced) };
             }
         } finally {
             if (result.text !== null) {
@@ -1782,7 +1821,7 @@ function installRequestServiceOverride() {
             return sendExternalStream(request, signal, label);
         }
         const json = await vanillaSendRequest.call(self, request, false, signal);
-        return finishExternalResponse(json, extractData, label);
+        return finishExternalResponse(json, extractData, label, isForcedChoice(request.tool_choice));
     };
     override.__toolDelivery = true;
     service.sendRequest = override;

@@ -604,6 +604,7 @@ function extractMessageFromData(data) {
 function streamingText(chunk) {
     if (typeof chunk?.choices?.[0]?.delta?.content === 'string') return chunk.choices[0].delta.content;
     if (chunk?.delta?.type === 'text_delta') return chunk.delta.text ?? '';
+    if (chunk?.type === 'content-delta') return chunk.delta?.message?.content?.text ?? '';
     if (Array.isArray(chunk?.candidates)) {
         return (chunk.candidates[0]?.content?.parts ?? []).filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
     }
@@ -679,6 +680,19 @@ export function mixedToolCallResponse(args, { otherName = 'roll_dice', otherArgs
     const data = toolCallResponse(args);
     data.choices[0].message.tool_calls.push({ id: 'call_2', type: 'function', function: { name: otherName, arguments: otherArgs } });
     return data;
+}
+
+// Cohere (v2 chat) streaming events delivering `args` through write_reply.
+export function cohereToolCallStream(args, { name = 'write_reply', size = 7, leadingText = null } = {}) {
+    const chunks = [{ type: 'message-start', delta: { message: { role: 'assistant' } } }];
+    if (leadingText) chunks.push({ type: 'content-delta', index: 0, delta: { message: { content: { text: leadingText } } } });
+    chunks.push({ type: 'tool-call-start', index: 0, delta: { message: { tool_calls: { id: 'call_1', type: 'function', function: { name, arguments: '' } } } } });
+    for (const part of pieces(args, size)) {
+        chunks.push({ type: 'tool-call-delta', index: 0, delta: { message: { tool_calls: { function: { arguments: part } } } } });
+    }
+    chunks.push({ type: 'tool-call-end', index: 0 });
+    chunks.push({ type: 'message-end', delta: { finish_reason: 'TOOL_CALL' } });
+    return chunks;
 }
 
 // ---- Gemini (Google AI Studio / Vertex AI) ----------------------------------

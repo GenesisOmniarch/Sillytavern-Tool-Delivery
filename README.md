@@ -59,7 +59,9 @@ SceneVault の推敲のように、拡張機能がチャットの外で送るリ
 - 設定はチャットと共通です（有効/無効・呼び出しの強制・救済）。「Enable function calling」がOFFの接続や、この拡張を無効にしているときは、目印を外して普通に送ります（素通し）
 - 取り出した本文はチャットには書き込まず、後処理（Regex・トリム）も掛けません。呼び出し元の拡張機能がそのまま受け取ります
 - デバッグログには `request from SceneVault #1: delivered (...)` のように、呼び出し元と結果だけを記録します（本文は記録しません）
-- 対応している接続先の形式はチャットと同じです（OpenAI互換・Claude・Gemini、非ストリーミングのCohere）。Geminiの `MALFORMED_FUNCTION_CALL` からの救済もストリーミング時に効きます
+- 対応している接続先の形式はチャットと同じです（OpenAI互換・Claude・Gemini・Cohere。Cohereはストリーミングにも対応）。Geminiの `MALFORMED_FUNCTION_CALL` からの救済もストリーミング時に効きます
+- 呼び出しを強制しているとき（既定）、ストリーミング中は `write_reply` の本文だけを渡し、呼び出しの前にモデルが書いた通常テキストは渡しません（呼び出し元の表示で2つが混ざらないようにするため）。最後まで呼び出しが来なかったときだけ、終わりに通常テキストを渡します
+- 呼び出し元には結果の情報（`toolDelivery`／`tool_delivery`）も渡します。応答が途中で切れて本文を取り出せなかったときなどに、呼び出し元が正しい理由を表示できます
 
 拡張機能の開発者向け: `globalThis.ToolDelivery`（`apiVersion: 1`）の `acceptsRequests()` が `true` のとき、`ChatCompletionService.sendRequest` に渡すリクエスト（接続プロファイル経由なら `ConnectionManagerRequestService.sendRequest` の `overridePayload`）に `tool_delivery: { caller: '拡張機能名' }` を入れてください。戻り値の形は `ChatCompletionService.sendRequest` と同じです。詳しくは `docs/SPEC.md` の14章を参照してください。
 

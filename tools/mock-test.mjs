@@ -14,7 +14,7 @@ import {
     createSillyTavern, STREAM_ERROR, toolArgs, toolCallStream, contentStream,
     toolCallResponse, contentResponse, mixedToolCallStream, mixedToolCallResponse,
     geminiToolCallStream, geminiMalformedStream, geminiTextStream, geminiToolCallResponse,
-    geminiEmptyCandidateResponse, claudeToolCallStream, claudeToolCallResponse, cohereToolCallResponse,
+    geminiEmptyCandidateResponse, claudeToolCallStream, claudeToolCallResponse, cohereToolCallResponse, cohereToolCallStream,
 } from './st-sim.mjs';
 
 // The extension's own console lines (debug log tests, warnings) are not
@@ -758,7 +758,7 @@ await test('extension requests / non-streaming tool call comes back as text', as
     assert.equal(body.tool_choice, 'required');
     assert.equal(data.choices[0].message.content, REPLY);
     assert.ok(!data.choices[0].message.tool_calls, 'the call is removed');
-    assert.deepEqual(data.tool_delivery, { delivered: true, kind: 'complete' });
+    assert.deepEqual(data.tool_delivery, { delivered: true, kind: 'complete', seen: true, forced: true });
     // Nothing is written into the chat.
     assert.equal(st.chat.length, 1);
     assertUserIntact(st);
@@ -769,6 +769,7 @@ await test('extension requests / non-streaming with extractData', async () => {
     st.setServerReply(toolCallResponse(toolArgs(REPLY)));
     const result = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, true);
     assert.equal(result.content, REPLY);
+    assert.equal(result.tool_delivery.delivered, true);
 });
 
 await test('extension requests / non-streaming Claude and Gemini shapes', async () => {
@@ -796,7 +797,7 @@ await test('extension requests / plain text passes through', async () => {
     st.setServerReply(contentResponse(REPLY));
     const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
     assert.equal(data.choices[0].message.content, REPLY);
-    assert.deepEqual(data.tool_delivery, { delivered: false, kind: null });
+    assert.deepEqual(data.tool_delivery, { delivered: false, kind: null, seen: false, forced: true });
 });
 
 await test('extension requests / forced call modes', async () => {
@@ -861,6 +862,61 @@ await test('extension requests / streaming plain text passes through', async () 
     st.setServerReply(contentStream(REPLY));
     const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false));
     assert.equal(texts.at(-1), REPLY);
+    // Forced, but no call came: the plain text is given once, at the end.
+    assert.ok(texts.slice(0, -1).every(t => t === ''), 'no plain text before the end');
+});
+
+await test('extension requests / streaming plain text step by step when not forced', async () => {
+    const st = await createSillyTavern({ settings: { forceMode: 'auto' } });
+    st.setServerReply(contentStream(REPLY));
+    const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+    assert.ok(texts.filter(Boolean).length > 3);
+    assert.ok(texts.every(t => REPLY.startsWith(t)));
+});
+
+await test('extension requests / forced: text before the call is not passed on', async () => {
+    const st = await createSillyTavern();
+    const leading = { leadingText: 'plain text before the call' };
+    for (const [source, chunks] of [
+        ['makersuite', geminiToolCallStream(REPLY, leading)],
+        ['cohere', cohereToolCallStream(toolArgs(REPLY), leading)],
+        ['openai', [{ choices: [{ index: 0, delta: { content: leading.leadingText } }] }, ...toolCallStream(toolArgs(REPLY))]],
+    ]) {
+        st.setServerReply(chunks);
+        const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: source, stream: true }, false));
+        assert.equal(texts.at(-1), REPLY, source);
+        assert.ok(texts.every(t => REPLY.startsWith(t)), `${source}: every step is a prefix of the reply`);
+    }
+});
+
+await test('extension requests / streaming Cohere', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(cohereToolCallStream(toolArgs(REPLY)));
+    const texts = await readAll(await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, chat_completion_source: 'cohere', stream: true }, false));
+    assert.equal(texts.at(-1), REPLY);
+    assert.ok(texts.filter(Boolean).length > 3, 'the reply arrives step by step');
+    assert.ok(texts.every(t => REPLY.startsWith(t)));
+});
+
+await test('extension requests / status on streamed chunks', async () => {
+    const st = await createSillyTavern();
+    st.setServerReply(toolCallStream(toolArgs(REPLY)));
+    let last = null;
+    for await (const chunk of (await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false))()) last = chunk;
+    assert.deepEqual(last.toolDelivery, { delivered: true, kind: 'complete', seen: true, forced: true });
+});
+
+await test('extension requests / cut off with salvage off: call seen, nothing delivered', async () => {
+    const st = await createSillyTavern({ settings: { salvage: false } });
+    st.setServerReply(toolCallStream(toolArgs(REPLY)).slice(0, 6));
+    let last = null;
+    for await (const chunk of (await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false))()) last = chunk;
+    assert.equal(last.text, '');
+    assert.deepEqual(last.toolDelivery, { delivered: false, kind: null, seen: true, forced: true });
+    st.setServerReply(toolCallResponse(toolArgs(REPLY).slice(0, 20)));
+    const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.deepEqual(data.tool_delivery, { delivered: false, kind: null, seen: true, forced: true });
 });
 
 await test('extension requests / sent as they are when delivery is off', async () => {
