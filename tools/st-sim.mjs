@@ -324,6 +324,7 @@ return {
     parseDeliveryArgs: typeof parseDeliveryArgs === 'function' ? parseDeliveryArgs : undefined,
     parseMalformedCall: typeof parseMalformedCall === 'function' ? parseMalformedCall : undefined,
     getPreviewText: typeof preview === 'object' ? () => preview.text : undefined,
+    getLogEntries: typeof logEntries === 'object' ? () => logEntries.slice() : undefined,
 };`);
     const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub, importModule);
     Object.assign(extensionSettings.tool_delivery ?? {}, settings);

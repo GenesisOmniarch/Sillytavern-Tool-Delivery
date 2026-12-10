@@ -16,6 +16,13 @@ import {
     geminiEmptyCandidateResponse, claudeToolCallStream, claudeToolCallResponse, cohereToolCallResponse,
 } from './st-sim.mjs';
 
+// The extension's own console lines (debug log tests, warnings) are not
+// test output.
+for (const level of ['log', 'warn']) {
+    const original = console[level];
+    console[level] = (...args) => { if (args[0] !== '[ToolDelivery]') original(...args); };
+}
+
 const USER_TEXT = 'ユーザーの発言です。';
 const REPLY = '「こんにちは」と彼女は言った。\n改行と "引用" と \\ バックスラッシュ、絵文字😀も含む返答。';
 
@@ -568,6 +575,55 @@ await test('settings / options added later are filled in for saved settings', as
     assert.equal(st.lastRequest.tool_choice, 'required', 'saved choice kept');
     assert.ok(st.internals.getPreviewText(), 'streamPreview default applied');
     assert.equal(st.chat[1].mes, REPLY);
+});
+
+// ---- Debug log in the settings panel ---------------------------------------------------
+
+function assertNoBodies(entries, ...texts) {
+    for (const entry of entries) {
+        for (const text of texts) {
+            for (let i = 0; i + 6 <= text.length; i += 3) {
+                assert.ok(!entry.includes(text.slice(i, i + 6)), `log entry must not contain reply text: ${entry}`);
+            }
+        }
+    }
+}
+
+await test('debug log / entries recorded with debug on, without message bodies', async () => {
+    const st = await geminiChat({ settings: { debug: true } });
+    await st.generateStreaming('normal', geminiToolCallStream(REPLY));
+    await st.generateStreaming('normal', geminiMalformedStream(`Malformed function call: print(default_api.write_reply(text=${JSON.stringify(REPLY)}))`));
+    await st.settle();
+    const entries = st.internals.getLogEntries();
+    const joined = entries.join('\n');
+    assert.match(joined, /tool_choice set to/);
+    assert.match(joined, /message text written/);
+    assert.match(joined, /salvaging from finishMessage/);
+    assert.ok(entries.every(e => /^\d\d:\d\d:\d\d /.test(e)), 'entries start with a time');
+    assertNoBodies(entries, REPLY, USER_TEXT);
+});
+
+await test('debug log / nothing recorded with debug off', async () => {
+    const st = await freshChat();
+    await st.generateStreaming('normal', toolCallStream(toolArgs(REPLY)));
+    await st.settle();
+    assert.deepEqual(st.internals.getLogEntries(), []);
+});
+
+await test('debug log / warnings are recorded even with debug off', async () => {
+    const st = await freshChat({ stModules: false });
+    const entries = st.internals.getLogEntries();
+    assert.equal(entries.length, 1);
+    assert.match(entries[0], /\[!\] cleanUpMessage is not available/);
+});
+
+await test('debug log / keeps only the newest 200 entries', async () => {
+    const st = await freshChat({ settings: { debug: true } });
+    for (let i = 0; i < 70; i++) {
+        await st.generateNonStreaming('normal', toolCallResponse(toolArgs(REPLY)));
+    }
+    await st.settle();
+    assert.equal(st.internals.getLogEntries().length, 200);
 });
 
 // ---- Report --------------------------------------------------------------

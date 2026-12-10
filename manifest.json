@@ -7,7 +7,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "GenesisOmniarch",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "homePage": "https://github.com/GenesisOmniarch/Sillytavern-tool-delivery-extension",
     "auto_update": true
 }

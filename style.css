@@ -3,3 +3,21 @@
     font-size: 0.9em;
     margin-top: 0.25em;
 }
+
+.tool-delivery-settings .tool-delivery-log-panel {
+    margin-top: 0.5em;
+}
+
+.tool-delivery-settings .tool-delivery-log {
+    width: 100%;
+    font-family: monospace;
+    font-size: 0.8em;
+    white-space: pre;
+    overflow: auto;
+    resize: vertical;
+}
+
+.tool-delivery-settings .tool-delivery-log-buttons {
+    display: flex;
+    gap: 0.5em;
+}

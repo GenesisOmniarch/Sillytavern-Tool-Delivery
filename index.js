@@ -83,10 +83,95 @@ function fillMissingSettings() {
     }
 }
 
+// ---- Debug log ----------------------------------------------------------------
+// Debug messages go to the browser console and to a log box in the settings
+// panel, so that they can be read where no developer tools are available
+// (phones). Messages only carry states and lengths, never message bodies.
+const LOG_LIMIT = 200;
+const logEntries = [];
+
+function formatLogArg(arg) {
+    if (typeof arg === 'string') {
+        return arg;
+    }
+    if (arg instanceof Error) {
+        return `${arg.name}: ${arg.message}`;
+    }
+    if (arg === undefined) {
+        return 'undefined';
+    }
+    try {
+        return JSON.stringify(arg);
+    } catch {
+        return String(arg);
+    }
+}
+
+function addLogEntry(level, args) {
+    const time = new Date().toTimeString().slice(0, 8);
+    const line = `${time} ${level === 'warn' ? '[!] ' : ''}${args.map(formatLogArg).join(' ')}`;
+    logEntries.push(line);
+    if (logEntries.length > LOG_LIMIT) {
+        logEntries.splice(0, logEntries.length - LOG_LIMIT);
+    }
+    renderLogBox();
+}
+
 function log(...args) {
     if (getSettings().debug) {
         console.log('[ToolDelivery]', ...args);
+        addLogEntry('log', args);
     }
+}
+
+// Problems the user should know about: always logged, debug or not.
+function warn(...args) {
+    console.warn('[ToolDelivery]', ...args);
+    addLogEntry('warn', args);
+    // Show the log box even with debug logging off.
+    if (typeof document !== 'undefined') {
+        document.getElementById('tool_delivery_log_panel')?.style.removeProperty('display');
+    }
+}
+
+function getLogBox() {
+    return typeof document === 'undefined' ? null : document.getElementById('tool_delivery_log');
+}
+
+function renderLogBox() {
+    const box = getLogBox();
+    if (!box) {
+        return;
+    }
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 4;
+    box.value = logEntries.join('\n');
+    if (atBottom) {
+        box.scrollTop = box.scrollHeight;
+    }
+}
+
+function clearLog() {
+    logEntries.length = 0;
+    renderLogBox();
+}
+
+async function copyLog() {
+    const text = logEntries.join('\n');
+    try {
+        await navigator.clipboard.writeText(text);
+    } catch {
+        // No clipboard API (plain http on a phone): select the text so it
+        // can be copied by hand, and try the legacy command.
+        const box = getLogBox();
+        box?.focus();
+        box?.select();
+        try {
+            document.execCommand('copy');
+        } catch {
+            // nothing more to try
+        }
+    }
+    globalThis.toastr?.info?.(getUiText().logCopied);
 }
 
 const SIMPLE_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
@@ -459,7 +544,7 @@ async function loadStModules() {
         log('power-user.js not loadable; auto-swipe is not checked', error);
     }
     if (!stModules.cleanUpMessage) {
-        console.warn('[ToolDelivery] cleanUpMessage is not available: "AI Output" regex scripts and trimming are not applied to delivered replies.');
+        warn('cleanUpMessage is not available: "AI Output" regex scripts and trimming are not applied to delivered replies.');
     }
 }
 
@@ -1029,6 +1114,10 @@ const UI_TEXT = {
         streamPreview: 'Show the reply while streaming',
         debug: 'Debug logging (never logs message bodies)',
         note: 'Requires function calling enabled and Prompt Post-Processing set to None. With Gemini, keep streaming on: a failed (malformed) call can only be salvaged while streaming.',
+        logTitle: 'Debug log (newest at the bottom; states and lengths only)',
+        logCopy: 'Copy',
+        logClear: 'Clear',
+        logCopied: 'Debug log copied',
     },
     ja: {
         enabled: 'tool納品を有効にする',
@@ -1040,6 +1129,10 @@ const UI_TEXT = {
         streamPreview: 'ストリーミング中に本文を表示する',
         debug: 'デバッグログ（本文は記録しません）',
         note: 'Function callingを有効にし、Prompt Post-ProcessingをNoneにしてください。Geminiではストリーミングを有効にしてください。失敗した（不正な形式の）呼び出しから救済できるのはストリーミング時だけです。',
+        logTitle: 'デバッグログ（下が新しい。状態と文字数だけで、本文は含みません）',
+        logCopy: 'コピー',
+        logClear: 'クリア',
+        logCopied: 'デバッグログをコピーしました',
     },
 };
 
@@ -1070,6 +1163,14 @@ function addSettingsUi() {
                     <option value="required" ${settings.forceMode === 'required' ? 'selected' : ''}>${text.forceRequired}</option>
                     <option value="auto" ${settings.forceMode === 'auto' ? 'selected' : ''}>${text.forceAuto}</option>
                 </select>${checkbox('salvage', text.salvage)}${checkbox('streamPreview', text.streamPreview)}${checkbox('debug', text.debug)}
+                <div id="tool_delivery_log_panel" class="tool-delivery-log-panel"${settings.debug || logEntries.length ? '' : ' style="display: none;"'}>
+                    <small>${text.logTitle}</small>
+                    <textarea id="tool_delivery_log" class="text_pole tool-delivery-log" rows="10" readonly spellcheck="false"></textarea>
+                    <div class="tool-delivery-log-buttons">
+                        <div id="tool_delivery_log_copy" class="menu_button">${text.logCopy}</div>
+                        <div id="tool_delivery_log_clear" class="menu_button">${text.logClear}</div>
+                    </div>
+                </div>
                 <div class="tool-delivery-note">${text.note}</div>
             </div>
         </div>
@@ -1080,8 +1181,15 @@ function addSettingsUi() {
         $(`#tool_delivery_${key}`).on('change', function () {
             settings[key] = !!$(this).prop('checked');
             getCtx().saveSettingsDebounced();
+            if (key === 'debug') {
+                $('#tool_delivery_log_panel').toggle(settings.debug || logEntries.length > 0);
+                log('debug log on');
+            }
         });
     }
+    $('#tool_delivery_log_copy').on('click', () => { copyLog(); });
+    $('#tool_delivery_log_clear').on('click', clearLog);
+    renderLogBox();
     $('#tool_delivery_force_mode').on('change', function () {
         settings.forceMode = String($(this).val());
         getCtx().saveSettingsDebounced();
