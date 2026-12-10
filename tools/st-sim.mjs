@@ -276,7 +276,11 @@ export async function createSillyTavern({ exposeToolManager = true, exposeServic
         const served = [];
         servedChunks.push(served);
         const body = new ReadableStream({
-            pull(controller) {
+            async pull(controller) {
+                // { delayMs } waits before the next chunk (a slow stream).
+                while (next < chunks.length && typeof chunks[next]?.delayMs === 'number') {
+                    await new Promise(r => setTimeout(r, chunks[next++].delayMs));
+                }
                 if (next >= chunks.length) {
                     controller.enqueue(encoder.encode('data: [DONE]\n\n'));
                     controller.close();

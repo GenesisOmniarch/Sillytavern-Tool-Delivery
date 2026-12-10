@@ -991,10 +991,10 @@ await test('retry / non-streaming chat', async () => {
 
 await test('retry / empty (blocked) and error replies are retried', async () => {
     const st = await freshChat();
-    st.queueServerReplies([], [{ error: { message: 'blocked' } }], { httpStatus: 503 }, toolCallStream(toolArgs(REPLY)));
+    st.queueServerReplies([], [{ error: { message: 'blocked' } }], toolCallStream(toolArgs(REPLY)));
     await st.generateStreaming('normal', null, { viaFetch: true });
     await st.settle();
-    assert.equal(st.serverRequests.length, 4);
+    assert.equal(st.serverRequests.length, 3);
     assert.equal(lastChar(st).mes, REPLY);
     const ns = await freshChat();
     ns.queueServerReplies({ choices: [{ index: 0, finish_reason: 'content_filter', message: { role: 'assistant', content: '' } }] }, { code: 500, msg: 'Server exception' }, toolCallResponse(toolArgs(REPLY)));
@@ -1013,12 +1013,14 @@ await test('retry / gives up after the limit and passes the last reply on', asyn
     assert.equal(lastChar(st).mes, 'plain text');
 });
 
-await test('retry / a 4xx error is not retried', async () => {
-    const st = await freshChat();
-    st.queueServerReplies({ httpStatus: 401, body: { error: { message: 'bad key' } } }, toolCallResponse(toolArgs(REPLY)));
-    const response = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false).catch(e => e);
-    assert.ok(response instanceof Error);
-    assert.equal(st.serverRequests.length, 1);
+await test('retry / HTTP errors (4xx, 5xx) are not retried', async () => {
+    for (const httpStatus of [401, 503]) {
+        const st = await freshChat();
+        st.queueServerReplies({ httpStatus, body: { error: { message: 'error' } } }, toolCallResponse(toolArgs(REPLY)));
+        const response = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false).catch(e => e);
+        assert.ok(response instanceof Error, String(httpStatus));
+        assert.equal(st.serverRequests.length, 1, String(httpStatus));
+    }
 });
 
 await test('retry / off: setting off, Auto mode, or no write_reply in the request', async () => {
@@ -1091,6 +1093,20 @@ await test('retry / Stop while waiting ends the request without resending', asyn
         body: JSON.stringify({ ...BASE_REQUEST, stream: true, tools: [{ type: 'function', function: { name: 'write_reply' } }] }),
     }));
     assert.ok(st.serverRequests.length <= 1);
+});
+
+await test('retry / Stop while a stream is held back: no resend, the abort is passed on', async () => {
+    const st = await freshChat();
+    const thinking = { choices: [{ index: 0, delta: { reasoning_content: 'thinking' } }] };
+    const controller = new AbortController();
+    const body = JSON.stringify({ ...BASE_REQUEST, stream: true, tools: [{ type: 'function', function: { name: 'write_reply' } }] });
+    st.queueServerReplies([thinking, { delayMs: 200 }, ...contentStream('plain')], toolCallStream(toolArgs(REPLY)));
+    const before = st.serverRequests.length;
+    const pending = globalThis.fetch('/api/backends/chat-completions/generate', { method: 'POST', body, signal: controller.signal });
+    setTimeout(() => controller.abort(), 50);
+    await assert.rejects(pending, error => error?.name === 'AbortError');
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(st.serverRequests.length - before, 1, 'nothing sent after Stop');
 });
 
 await test('retry / log: resends recorded without text', async () => {

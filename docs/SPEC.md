@@ -137,7 +137,7 @@
   - 見える本文（OpenAI互換の `delta.content`、Claudeの `text_delta`、Cohereの `content-delta`、Geminiの `thought` でない `text`）、エラーイベント、呼び出しなしの終了 → その試行を中断（`AbortController`）して送り直す。
   - 推論（`reasoning_content`、Geminiの `thought` パート）、空の本文、使用量などは判断に使わない。
 - **上限**: `retryMax`（1〜10、既定3）回まで送り直す。最後の試行は確認せずにそのまま返す。
-- **HTTPエラー**: 4xxはそのまま返す（送り直さない）。5xxは送り直す。読み取り中の接続エラーも送り直す。
+- **HTTPエラー**: ステータスが4xx・5xxの応答はそのまま返す（送り直さない）。呼び出しの有無とは関係がなく、呼び出し元が扱うため（SceneVaultは502/503を自分で再試行する）。HTTP 200で返るエラー本文（Kie.aiの `{"code", "msg"}`）は「呼び出しなし」として送り直す。読み取り中の接続エラーも送り直す。
 - **中断**: 呼び出し元の `signal` を各試行の `AbortController` につなぐ。Stopで中断されたら送り直さずに中断を伝える。
 - **ログ**: 試行ごとに理由（`plain text instead of a call`、`no call (empty or blocked)` など）と回数、呼び出しが届いた試行の番号だけを記録する（本文は記録しない）。送り直すたびに `toastr.info` で通知する。
 

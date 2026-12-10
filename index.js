@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.0';
+const EXTENSION_VERSION = '0.5.1';
 
 const defaultSettings = {
     enabled: true,
@@ -1866,8 +1866,11 @@ function exposePublicApi() {
 //     visible text, an error event, or the end without a call -> the
 //     attempt is cancelled at once (no more output is generated for it)
 //     and the request is sent again.
-// Reasoning (thoughts) never decides. Responses with an HTTP 4xx status
-// (bad request, key, quota) are passed on, never retried.
+// Reasoning (thoughts) never decides. Responses with an HTTP error status
+// (bad request, key, quota, server down) are passed on, never retried:
+// they say nothing about the call, and callers handle them (SceneVault
+// retries 502 / 503 itself). Error bodies sent with HTTP 200 (Kie.ai's
+// {"code", "msg"}) count as "no call" and are retried.
 const CHAT_COMPLETION_GENERATE_PATH = '/api/backends/chat-completions/generate';
 let retryCounter = 0;
 
@@ -2074,15 +2077,13 @@ async function fetchWithRetry(originalFetch, input, init, request) {
             logSummary(`${label}: no write_reply call after ${limit} retries; the last response is passed on as it is`);
             return response;
         }
-        if (!response.ok && response.status < 500) {
+        if (!response.ok) {
             log(`${label}: HTTP ${response.status}, passed on (not retried)`);
             return response;
         }
         let result;
         try {
-            result = !response.ok
-                ? { verdict: `HTTP ${response.status}` }
-                : request.stream ? await checkStreamedResponse(response) : await checkJsonResponse(response);
+            result = request.stream ? await checkStreamedResponse(response) : await checkJsonResponse(response);
         } catch (error) {
             if (outer?.aborted) {
                 throw error;
