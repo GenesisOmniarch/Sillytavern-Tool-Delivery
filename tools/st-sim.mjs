@@ -221,7 +221,7 @@ function createToolManager() {
 // `chatCompletionSettings` sets SillyTavern's Chat Completion settings
 // (function_calling, ...), `exposeService: false` leaves ChatCompletionService
 // out of the context.
-export async function createSillyTavern({ exposeToolManager = true, exposeService = true, settings = {}, request = {}, beforeLoad = null, powerUser = {}, regexScripts = [], stModules = true, savedSettings = null, chatCompletionSettings = {} } = {}) {
+export async function createSillyTavern({ exposeToolManager = true, exposeService = true, settings = {}, request = {}, beforeLoad = null, powerUser = {}, regexScripts = [], stModules = true, savedSettings = null, chatCompletionSettings = {}, errorRetryDelays = null } = {}) {
     const eventSource = createEventSource();
     if (beforeLoad) beforeLoad(eventSource, EVENTS);
     const ToolManager = createToolManager();
@@ -438,7 +438,7 @@ export async function createSillyTavern({ exposeToolManager = true, exposeServic
     // Settings are loaded before extensions start, as in SillyTavern.
     if (savedSettings || Object.keys(settings).length) extensionSettings.tool_delivery = { ...(savedSettings ?? {}), ...settings };
     const jqStub = () => ({ append() {}, on() {}, prop() {}, val() {} });
-    const factory = new Function('SillyTavern', 'jQuery', '$', '__toolDeliveryImport', `${code}
+    const factory = new Function('SillyTavern', 'jQuery', '$', '__toolDeliveryImport', '__toolDeliveryTestHooks', `${code}
 return {
     salvageText,
     parseDeliveryArgs: typeof parseDeliveryArgs === 'function' ? parseDeliveryArgs : undefined,
@@ -453,7 +453,7 @@ return {
 };`);
     // The extension sends streamed requests with fetch.
     globalThis.fetch = serverFetch;
-    const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub, importModule);
+    const internals = factory({ getContext: () => ctx }, fn => readyCallbacks.push(fn), jqStub, importModule, { errorRetryDelays: errorRetryDelays ?? [1, 1, 1, 1] });
     Object.assign(extensionSettings.tool_delivery ?? {}, settings);
     for (const fn of readyCallbacks) await fn();
     Object.assign(extensionSettings.tool_delivery, settings);

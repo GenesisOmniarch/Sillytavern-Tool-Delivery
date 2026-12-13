@@ -1149,15 +1149,81 @@ await test('retry / log: what each failed attempt brought, never its text', asyn
     assert.equal(lastChar(st).mes, REPLY);
 });
 
-await test('retry / log: the last attempt is described too (debug on)', async () => {
+await test('retry / log: giving up describes the last attempt', async () => {
     const st = await freshChat({ settings: { debug: true, retryMax: 1 } });
-    const blocked = [{ choices: [{ index: 0, delta: { content: '' }, finish_reason: 'content_filter' }] }];
+    const blocked = [{ choices: [{ index: 0, delta: { content: '' }, finish_reason: 'content_filter' }] }, { usage: { completion_tokens: 50 }, credits_consumed: 0.02 }];
     st.queueServerReplies(blocked, blocked);
     await st.generateStreaming('normal', null, { viaFetch: true });
-    await new Promise(r => setTimeout(r, 20));
+    await st.settle();
+    st.internals.flushSummary();
     const joined = st.internals.getLogEntries().join('\n');
-    assert.match(joined, /last attempt: no call \(empty or blocked\) \[events 1, finish content_filter/);
+    assert.match(joined, /no call \(empty or blocked\) \(openai\) \[events 2, finish content_filter.*\]; gave up after 1 resend\(s\) for no call and 0 for connection errors/);
     assert.equal(st.serverRequests.length, 2);
+});
+
+const KIE_ERROR = { rawBody: '{"code":500,"msg":"Network error, please try again later."}' };
+
+await test('retry / connection errors: waits, then drops tool_choice, then the call comes', async () => {
+    const st = await freshChat({ settings: { debug: true } });
+    st.queueServerReplies(KIE_ERROR, KIE_ERROR, toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 3);
+    assert.equal(st.serverRequests[0].body.tool_choice, 'required');
+    assert.equal(st.serverRequests[1].body.tool_choice, 'required', 'first resend unchanged');
+    assert.ok(!('tool_choice' in st.serverRequests[2].body), 'second resend without tool_choice');
+    assert.deepEqual(st.serverRequests[2].body.tools.map(t => t.function.name), ['write_reply'], 'write_reply stays');
+    assert.equal(lastChar(st).mes, REPLY);
+    st.internals.flushSummary();
+    const joined = st.internals.getLogEntries().join('\n');
+    assert.match(joined, /connection error before generating \(openai\) \[.*error code 500: Network error.*\]; sending again in 0\.001s \(connection error 1\/4\)/);
+    assert.match(joined, /sending again in 0\.001s, without tool_choice from now on \(connection error 2\/4\)/);
+});
+
+await test('retry / connection errors have their own budget', async () => {
+    const st = await freshChat({ settings: { retryMax: 1 } });
+    st.queueServerReplies(KIE_ERROR, KIE_ERROR, contentStream('plain'), toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 4);
+    assert.equal(lastChar(st).mes, REPLY);
+    // Non-streaming too.
+    const ns = await freshChat({ settings: { retryMax: 1 } });
+    ns.queueServerReplies({ code: 500, msg: 'Network error' }, toolCallResponse(toolArgs(REPLY)));
+    await ns.generateNonStreaming('normal', null, { viaFetch: true });
+    await ns.settle();
+    assert.equal(ns.serverRequests.length, 2);
+    assert.equal(lastChar(ns).mes, REPLY);
+});
+
+await test('retry / connection errors: gives up after 4 resends, passes the error on', async () => {
+    const st = await freshChat();
+    st.queueServerReplies(KIE_ERROR, KIE_ERROR, KIE_ERROR, KIE_ERROR, KIE_ERROR, toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 5);
+});
+
+await test('retry / an error after generating counts as no call', async () => {
+    const st = await freshChat({ settings: { debug: true, retryMax: 1 } });
+    const failedAfterThinking = [{ choices: [{ index: 0, delta: { reasoning_content: 'thinking' } }] }, { error: { message: 'stream failed' } }];
+    st.queueServerReplies(failedAfterThinking, failedAfterThinking);
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    assert.equal(st.serverRequests.length, 2, 'no-call budget (1), not the connection error budget');
+    assert.ok(st.serverRequests.every(r => r.body.tool_choice === 'required'));
+});
+
+await test('retry / Stop during the wait: nothing more is sent', async () => {
+    const st = await createSillyTavern({ errorRetryDelays: [300, 300, 300, 300] });
+    st.queueServerReplies(KIE_ERROR, toolCallStream(toolArgs(REPLY)));
+    const controller = new AbortController();
+    const body = JSON.stringify({ ...BASE_REQUEST, stream: true, tool_choice: 'required', tools: [{ type: 'function', function: { name: 'write_reply' } }] });
+    const pending = globalThis.fetch('/api/backends/chat-completions/generate', { method: 'POST', body, signal: controller.signal });
+    setTimeout(() => controller.abort(), 100);
+    await assert.rejects(pending, error => error?.name === 'AbortError');
+    await new Promise(r => setTimeout(r, 400));
+    assert.equal(st.serverRequests.length, 1);
 });
 
 await test('version / EXTENSION_VERSION matches manifest.json', async () => {

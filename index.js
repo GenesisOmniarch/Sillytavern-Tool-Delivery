@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.2';
+const EXTENSION_VERSION = '0.5.3';
 
 const defaultSettings = {
     enabled: true,
@@ -1873,6 +1873,11 @@ function exposePublicApi() {
 // {"code", "msg"}) count as "no call" and are retried.
 const CHAT_COMPLETION_GENERATE_PATH = '/api/backends/chat-completions/generate';
 let retryCounter = 0;
+// Waits before resending after a connection error (before anything was
+// generated). Its own budget, besides retryMax.
+// eslint-disable-next-line no-undef
+const testHooks = typeof __toolDeliveryTestHooks === 'object' && __toolDeliveryTestHooks ? __toolDeliveryTestHooks : {};
+const ERROR_RETRY_DELAYS = testHooks.errorRetryDelays ?? [2000, 4000, 6000, 8000];
 
 function getRetryLimit() {
     const value = Number(getSettings().retryMax);
@@ -2126,9 +2131,12 @@ function copyResponse(response, body) {
 // Reads a streamed response until an event decides. Returns
 // { verdict, response } where response (for 'call') replays the held
 // bytes and then the rest of the stream.
+// Reads a streamed response until an event decides. Returns { verdict,
+// info, pass, discard }: pass() gives the response as it came (the held
+// bytes, then the rest of the stream), discard() drops it.
 async function checkStreamedResponse(response) {
     if (!response.body) {
-        return { verdict: 'end' };
+        return { verdict: 'end', info: newAttemptInfo(), pass: () => response, discard: () => {} };
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -2158,10 +2166,6 @@ async function checkStreamedResponse(response) {
             }
         }
     }
-    if (verdict !== 'call') {
-        reader.cancel().catch(() => {});
-        return { verdict, info };
-    }
     let next = 0;
     const body = new ReadableStream({
         async pull(controller) {
@@ -2184,7 +2188,13 @@ async function checkStreamedResponse(response) {
             return reader.cancel(reason);
         },
     }, { highWaterMark: 0 });
-    return { verdict, response: copyResponse(response, body) };
+    return {
+        verdict,
+        info,
+        // The response as it came: the held bytes, then the rest.
+        pass: () => copyResponse(response, body),
+        discard: () => { reader.cancel().catch(() => {}); },
+    };
 }
 
 async function checkJsonResponse(response) {
@@ -2195,40 +2205,17 @@ async function checkJsonResponse(response) {
         data = JSON.parse(raw);
     } catch {
         info.unreadable++;
-        return { verdict: 'not JSON', info };
+        return { verdict: 'not JSON', info, pass: () => copyResponse(response, raw), discard: () => {} };
     }
     noteAttemptEvent(info, data);
     let calls = 0;
     // A copy: stripDeliveryCalls removes what it finds.
     stripDeliveryCalls(JSON.parse(raw), { onCapture: () => { calls++; }, onOther: () => { calls++; } });
+    const pass = () => copyResponse(response, raw);
     if (calls > 0) {
-        return { verdict: 'call', response: copyResponse(response, raw) };
+        return { verdict: 'call', info, pass, discard: () => {} };
     }
-    return { verdict: classifyResponseEvent(data) ?? 'end', info };
-}
-
-// The last attempt is passed on unchecked; with debug logging on, a copy
-// of it is read in the background to log what it brought.
-function inspectLastAttempt(response, request, label) {
-    if (!getSettings().debug || !response.ok) {
-        return response;
-    }
-    const report = (result) => {
-        log(`${label}: last attempt: ${result.verdict === 'call' ? 'write_reply call came' : RETRY_REASONS[result.verdict] ?? result.verdict}${describeAttempt(result.info)}`);
-    };
-    try {
-        if (request.stream && response.body) {
-            const [forCaller, forLog] = response.body.tee();
-            checkStreamedResponse(copyResponse(response, forLog)).then(report, () => {});
-            return copyResponse(response, forCaller);
-        }
-        if (!request.stream) {
-            checkJsonResponse(response.clone()).then(report, () => {});
-        }
-    } catch (error) {
-        logError('could not inspect the last attempt', error);
-    }
-    return response;
+    return { verdict: classifyResponseEvent(data) ?? 'end', info, pass, discard: () => {} };
 }
 
 const RETRY_REASONS = {
@@ -2236,12 +2223,62 @@ const RETRY_REASONS = {
     end: 'no call (empty or blocked)',
     error: 'error instead of a call',
     'not JSON': 'unreadable response',
+    'connection error': 'connection lost while reading',
 };
+
+// An error from the connection (Kie.ai's {"code", "msg"} with HTTP 200, an
+// error event, an unreadable body, a dropped connection) before anything
+// was generated. Such attempts are not charged (Kie.ai reports no
+// credits_consumed for them), so they get their own, longer budget.
+function isProviderError(result) {
+    const info = result.info;
+    const generated = info && (info.reasoningChars > 0 || Number(info.tokens?.out) > 0 || Number(info.credits) > 0);
+    if (generated) {
+        return false;
+    }
+    return result.verdict === 'error' || result.verdict === 'not JSON' || result.verdict === 'connection error'
+        || (result.verdict === 'end' && info?.errors.length > 0);
+}
+
+function abortableDelay(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+            return;
+        }
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+// The request body without tool_choice, or null when it has none.
+function withoutToolChoice(body) {
+    try {
+        const data = JSON.parse(body);
+        if (!Object.hasOwn(data, 'tool_choice')) {
+            return null;
+        }
+        delete data.tool_choice;
+        return JSON.stringify(data);
+    } catch {
+        return null;
+    }
+}
 
 async function fetchWithRetry(originalFetch, input, init, request) {
     const limit = getRetryLimit();
     const label = `retry check #${++retryCounter}`;
     const outer = init.signal ?? null;
+    let body = init.body;
+    let noCallRetries = 0;
+    let errorRetries = 0;
     for (let attempt = 0; ; attempt++) {
         if (outer?.aborted) {
             throw outer.reason ?? new DOMException('The operation was aborted.', 'AbortError');
@@ -2249,11 +2286,7 @@ async function fetchWithRetry(originalFetch, input, init, request) {
         const controller = new AbortController();
         const onAbort = () => controller.abort(outer.reason);
         outer?.addEventListener('abort', onAbort, { once: true });
-        const response = await originalFetch.call(globalThis, input, { ...init, signal: controller.signal });
-        if (attempt >= limit) {
-            logSummary(`${label}: no write_reply call after ${limit} retries; the last response is passed on as it is`);
-            return inspectLastAttempt(response, request, label);
-        }
+        const response = await originalFetch.call(globalThis, input, { ...init, body, signal: controller.signal });
         if (!response.ok) {
             log(`${label}: HTTP ${response.status}, passed on (not retried)`);
             return response;
@@ -2265,7 +2298,7 @@ async function fetchWithRetry(originalFetch, input, init, request) {
             if (outer?.aborted) {
                 throw error;
             }
-            result = { verdict: 'connection error' };
+            result = { verdict: 'connection error', info: null, error };
         }
         if (result.verdict === 'call') {
             if (attempt > 0) {
@@ -2273,13 +2306,41 @@ async function fetchWithRetry(originalFetch, input, init, request) {
             } else {
                 log(`${label}: write_reply call came on the first attempt`);
             }
-            return result.response;
+            return result.pass();
         }
+        const providerError = isProviderError(result);
+        const reason = (RETRY_REASONS[result.verdict] ?? result.verdict) + (providerError ? ', connection error before generating' : '');
+        const details = describeAttempt(result.info);
+        if (providerError ? errorRetries >= ERROR_RETRY_DELAYS.length : noCallRetries >= limit) {
+            logSummary(`${label}: ${reason} (${request.source})${details}; gave up after ${noCallRetries} resend(s) for no call and ${errorRetries} for connection errors, passed on as it is`);
+            if (result.pass) {
+                return result.pass();
+            }
+            throw result.error;
+        }
+        result.discard?.();
         outer?.removeEventListener('abort', onAbort);
         controller.abort();
-        const reason = RETRY_REASONS[result.verdict] ?? result.verdict;
-        logSummary(`${label}: ${reason} (${request.source})${describeAttempt(result.info)}; sending again (${attempt + 1}/${limit})`);
-        globalThis.toastr?.info?.(getUiText().retryToast(attempt + 1, limit));
+        if (providerError) {
+            const wait = ERROR_RETRY_DELAYS[errorRetries++];
+            let change = '';
+            // The same error twice: send without tool_choice (relays that drop
+            // it lose nothing; a model that rejects it gets a request it takes).
+            if (errorRetries >= 2) {
+                const changed = withoutToolChoice(body);
+                if (changed !== null) {
+                    body = changed;
+                    change = ', without tool_choice from now on';
+                }
+            }
+            logSummary(`${label}: ${reason} (${request.source})${details}; sending again in ${wait / 1000}s${change} (connection error ${errorRetries}/${ERROR_RETRY_DELAYS.length})`);
+            globalThis.toastr?.info?.(getUiText().errorRetryToast(wait / 1000, errorRetries, ERROR_RETRY_DELAYS.length));
+            await abortableDelay(wait, outer);
+        } else {
+            noCallRetries++;
+            logSummary(`${label}: ${reason} (${request.source})${details}; sending again (${noCallRetries}/${limit})`);
+            globalThis.toastr?.info?.(getUiText().retryToast(noCallRetries, limit));
+        }
     }
 }
 
@@ -2319,6 +2380,7 @@ const UI_TEXT = {
         retry: 'Resend when no call comes back (verify & retry)',
         retryMax: 'Max resends',
         retryToast: (n, max) => `No write_reply call came back. Sending again (${n}/${max})`,
+        errorRetryToast: (sec, n, max) => `The connection returned an error. Sending again in ${sec}s (${n}/${max})`,
         debug: 'Debug logging (never logs message bodies)',
         note: 'Requires function calling enabled and Prompt Post-Processing set to None. With Gemini, keep streaming on: a failed (malformed) call can only be salvaged while streaming.',
         logTitle: 'Debug log (newest at the bottom). No message text and no preset values are recorded.',
@@ -2339,6 +2401,7 @@ const UI_TEXT = {
         retry: '呼び出しが返らなければ送り直す（確認・やり直し）',
         retryMax: '送り直す上限回数',
         retryToast: (n, max) => `write_replyの呼び出しが返らなかったため、送り直しています（${n}/${max}）`,
+        errorRetryToast: (sec, n, max) => `接続先がエラーを返したため、${sec}秒後に送り直します（${n}/${max}）`,
         debug: 'デバッグログ（本文は記録しません）',
         note: 'Function callingを有効にし、Prompt Post-ProcessingをNoneにしてください。Geminiではストリーミングを有効にしてください。失敗した（不正な形式の）呼び出しから救済できるのはストリーミング時だけです。',
         logTitle: 'デバッグログ（下が新しい）。本文とプリセットの値は記録しません。',
