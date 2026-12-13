@@ -306,6 +306,9 @@ export async function createSillyTavern({ exposeToolManager = true, exposeServic
         if (reply && reply.httpStatus) {
             return new Response(JSON.stringify(reply.body ?? {}), { status: reply.httpStatus, headers: { 'Content-Type': 'application/json' } });
         }
+        if (reply && typeof reply.rawBody === 'string') {
+            return new Response(reply.rawBody, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
         if (body.stream) return sseResponse(reply ?? []);
         return new Response(JSON.stringify(reply ?? {}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }

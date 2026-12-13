@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.1';
+const EXTENSION_VERSION = '0.5.2';
 
 const defaultSettings = {
     enabled: true,
@@ -1959,20 +1959,164 @@ function classifyResponseEvent(parsed) {
     return null;
 }
 
-function classifySseEvent(eventText) {
-    const data = eventText.split(/\r?\n/)
-        .filter(line => line.startsWith('data:'))
-        .map(line => line.slice(5).replace(/^ /, ''))
-        .join('\n')
-        .trim();
+// The parsed JSON of one SSE event, or null. A body that is not SSE at all
+// (a JSON error sent instead of a stream) is read as one event.
+function parseSseEvent(eventText, info = null) {
+    const lines = eventText.split(/\r?\n/);
+    const dataLines = lines.filter(line => line.startsWith('data:'));
+    let data = dataLines.map(line => line.slice(5).replace(/^ /, '')).join('\n').trim();
+    if (dataLines.length === 0 && eventText.trim().startsWith('{')) {
+        data = eventText.trim();
+        if (info) {
+            info.notSse = true;
+        }
+    }
     if (data === '' || data === '[DONE]') {
         return null;
     }
     try {
-        return classifyResponseEvent(JSON.parse(data));
+        return JSON.parse(data);
     } catch {
+        if (info) {
+            info.unreadable++;
+        }
         return null;
     }
+}
+
+function classifySseEvent(eventText) {
+    return classifyResponseEvent(parseSseEvent(eventText));
+}
+
+// What one attempt without a call brought, for the debug log. Never text:
+// counts, finish / block reasons, token counts, error codes and the names
+// of the fields that came (not their values).
+function newAttemptInfo() {
+    return { events: 0, unreadable: 0, notSse: false, finish: new Set(), block: new Set(), reasoningChars: 0, tokens: null, credits: null, errors: [], fields: new Set() };
+}
+
+function collectFieldNames(value, path, fields, depth = 0) {
+    if (fields.size >= 16 || depth > 4 || !value || typeof value !== 'object') {
+        return;
+    }
+    const target = Array.isArray(value) ? value[0] : value;
+    if (!target || typeof target !== 'object') {
+        if (path) {
+            fields.add(path);
+        }
+        return;
+    }
+    for (const key of Object.keys(target)) {
+        const child = target[key];
+        const childPath = (path ? `${path}.` : '') + key + (Array.isArray(child) ? '[]' : '');
+        if (child && typeof child === 'object') {
+            collectFieldNames(child, childPath, fields, depth + 1);
+        } else {
+            fields.add(childPath);
+        }
+        if (fields.size >= 16) {
+            return;
+        }
+    }
+}
+
+function noteAttemptEvent(info, parsed) {
+    if (!parsed || typeof parsed !== 'object') {
+        return;
+    }
+    info.events++;
+    collectFieldNames(parsed, '', info.fields);
+    const short = value => String(value).slice(0, 120);
+    // Errors: { error: {...} } and Kie.ai's { code, msg } (code 200 = success).
+    if (parsed.error) {
+        const e = parsed.error;
+        info.errors.push(typeof e === 'object' ? `${e.code ?? e.type ?? e.status ?? ''} ${short(e.message ?? '')}`.trim() : short(e));
+    }
+    if (parsed.code !== undefined && parsed.code !== 200 && (parsed.msg !== undefined || parsed.message !== undefined)) {
+        info.errors.push(`code ${parsed.code}: ${short(parsed.msg ?? parsed.message)}`);
+    }
+    for (const choice of Array.isArray(parsed.choices) ? parsed.choices : []) {
+        for (const reason of [choice?.finish_reason, choice?.native_finish_reason]) {
+            if (reason) {
+                info.finish.add(String(reason));
+            }
+        }
+        for (const field of ['reasoning_content', 'reasoning']) {
+            const value = choice?.delta?.[field] ?? choice?.message?.[field];
+            if (typeof value === 'string') {
+                info.reasoningChars += value.length;
+            }
+        }
+    }
+    for (const candidate of Array.isArray(parsed.candidates) ? parsed.candidates : []) {
+        if (candidate?.finishReason) {
+            info.finish.add(String(candidate.finishReason));
+        }
+        for (const part of candidate?.content?.parts ?? []) {
+            if (part?.thought && typeof part.text === 'string') {
+                info.reasoningChars += part.text.length;
+            }
+        }
+    }
+    const block = parsed.promptFeedback?.blockReason ?? parsed.prompt_feedback?.block_reason;
+    if (block) {
+        info.block.add(String(block));
+    }
+    if (parsed.delta?.stop_reason) {
+        info.finish.add(String(parsed.delta.stop_reason));
+    }
+    if (parsed.delta?.type === 'thinking_delta' && typeof parsed.delta.thinking === 'string') {
+        info.reasoningChars += parsed.delta.thinking.length;
+    }
+    if (parsed.usage && typeof parsed.usage === 'object') {
+        info.tokens = {
+            out: parsed.usage.completion_tokens ?? parsed.usage.output_tokens ?? null,
+            reasoning: parsed.usage.completion_tokens_details?.reasoning_tokens ?? null,
+        };
+    }
+    // Kie.ai reports what a response cost.
+    if (typeof parsed.credits_consumed === 'number') {
+        info.credits = (info.credits ?? 0) + parsed.credits_consumed;
+    }
+    if (parsed.usageMetadata && typeof parsed.usageMetadata === 'object') {
+        info.tokens = {
+            out: parsed.usageMetadata.candidatesTokenCount ?? null,
+            reasoning: parsed.usageMetadata.thoughtsTokenCount ?? null,
+        };
+    }
+}
+
+function describeAttempt(info) {
+    if (!info) {
+        return '';
+    }
+    const parts = [`events ${info.events}`];
+    if (info.notSse) {
+        parts.push('not a stream (JSON body)');
+    }
+    if (info.unreadable) {
+        parts.push(`unreadable events ${info.unreadable}`);
+    }
+    if (info.finish.size) {
+        parts.push(`finish ${[...info.finish].join('/')}`);
+    }
+    if (info.block.size) {
+        parts.push(`blocked ${[...info.block].join('/')}`);
+    }
+    parts.push(`reasoning ${info.reasoningChars} chars`);
+    if (info.tokens) {
+        parts.push(`output tokens ${info.tokens.out ?? '?'}${info.tokens.reasoning !== null ? ` (reasoning ${info.tokens.reasoning})` : ''}`);
+    }
+    if (info.credits !== null) {
+        parts.push(`credits ${Math.round(info.credits * 10000) / 10000}`);
+    }
+    if (info.errors.length) {
+        parts.push(`error ${info.errors.slice(0, 2).join('; ')}`);
+    }
+    if (info.fields.size) {
+        parts.push(`fields ${[...info.fields].join(', ')}`);
+    }
+    return ` [${parts.join(', ')}]`;
 }
 
 function copyResponse(response, body) {
@@ -1988,13 +2132,19 @@ async function checkStreamedResponse(response) {
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    const info = newAttemptInfo();
     const held = [];
     let pending = '';
     let verdict = null;
+    const readEvent = (eventText) => {
+        const parsed = parseSseEvent(eventText, info);
+        noteAttemptEvent(info, parsed);
+        return classifyResponseEvent(parsed);
+    };
     while (!verdict) {
         const { done, value } = await reader.read();
         if (done) {
-            verdict = classifySseEvent(pending + decoder.decode()) ?? 'end';
+            verdict = readEvent(pending + decoder.decode()) ?? 'end';
             break;
         }
         held.push(value);
@@ -2002,7 +2152,7 @@ async function checkStreamedResponse(response) {
         const events = pending.split(/\r?\n\r?\n/);
         pending = events.pop();
         for (const event of events) {
-            verdict = classifySseEvent(event);
+            verdict = readEvent(event);
             if (verdict) {
                 break;
             }
@@ -2010,7 +2160,7 @@ async function checkStreamedResponse(response) {
     }
     if (verdict !== 'call') {
         reader.cancel().catch(() => {});
-        return { verdict };
+        return { verdict, info };
     }
     let next = 0;
     const body = new ReadableStream({
@@ -2039,19 +2189,46 @@ async function checkStreamedResponse(response) {
 
 async function checkJsonResponse(response) {
     const raw = await response.text();
+    const info = newAttemptInfo();
     let data;
     try {
         data = JSON.parse(raw);
     } catch {
-        return { verdict: 'not JSON' };
+        info.unreadable++;
+        return { verdict: 'not JSON', info };
     }
+    noteAttemptEvent(info, data);
     let calls = 0;
     // A copy: stripDeliveryCalls removes what it finds.
     stripDeliveryCalls(JSON.parse(raw), { onCapture: () => { calls++; }, onOther: () => { calls++; } });
     if (calls > 0) {
         return { verdict: 'call', response: copyResponse(response, raw) };
     }
-    return { verdict: classifyResponseEvent(data) ?? 'end' };
+    return { verdict: classifyResponseEvent(data) ?? 'end', info };
+}
+
+// The last attempt is passed on unchecked; with debug logging on, a copy
+// of it is read in the background to log what it brought.
+function inspectLastAttempt(response, request, label) {
+    if (!getSettings().debug || !response.ok) {
+        return response;
+    }
+    const report = (result) => {
+        log(`${label}: last attempt: ${result.verdict === 'call' ? 'write_reply call came' : RETRY_REASONS[result.verdict] ?? result.verdict}${describeAttempt(result.info)}`);
+    };
+    try {
+        if (request.stream && response.body) {
+            const [forCaller, forLog] = response.body.tee();
+            checkStreamedResponse(copyResponse(response, forLog)).then(report, () => {});
+            return copyResponse(response, forCaller);
+        }
+        if (!request.stream) {
+            checkJsonResponse(response.clone()).then(report, () => {});
+        }
+    } catch (error) {
+        logError('could not inspect the last attempt', error);
+    }
+    return response;
 }
 
 const RETRY_REASONS = {
@@ -2075,7 +2252,7 @@ async function fetchWithRetry(originalFetch, input, init, request) {
         const response = await originalFetch.call(globalThis, input, { ...init, signal: controller.signal });
         if (attempt >= limit) {
             logSummary(`${label}: no write_reply call after ${limit} retries; the last response is passed on as it is`);
-            return response;
+            return inspectLastAttempt(response, request, label);
         }
         if (!response.ok) {
             log(`${label}: HTTP ${response.status}, passed on (not retried)`);
@@ -2101,7 +2278,7 @@ async function fetchWithRetry(originalFetch, input, init, request) {
         outer?.removeEventListener('abort', onAbort);
         controller.abort();
         const reason = RETRY_REASONS[result.verdict] ?? result.verdict;
-        logSummary(`${label}: ${reason} (${request.source}); sending again (${attempt + 1}/${limit})`);
+        logSummary(`${label}: ${reason} (${request.source})${describeAttempt(result.info)}; sending again (${attempt + 1}/${limit})`);
         globalThis.toastr?.info?.(getUiText().retryToast(attempt + 1, limit));
     }
 }

@@ -1116,10 +1116,48 @@ await test('retry / log: resends recorded without text', async () => {
     await st.settle();
     st.internals.flushSummary();
     const joined = st.internals.getLogEntries().join('\n');
-    assert.match(joined, /plain text instead of a call \(openai\); sending again \(1\/3\)/);
+    assert.match(joined, /plain text instead of a call \(openai\) \[events \d+.*\]; sending again \(1\/3\)/);
     assert.match(joined, /write_reply call came on attempt 2/);
     assert.ok(!joined.includes('SECRET PLAIN TEXT'));
     assert.match(st.internals.getEnvironmentLines().join('\n'), /retry=true \(max 3\)/);
+});
+
+await test('retry / log: what each failed attempt brought, never its text', async () => {
+    const st = await freshChat({ settings: { debug: true, retryMax: 3 } });
+    const SECRET = 'SECRET THOUGHT TEXT';
+    const blocked = [
+        { choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: SECRET } }] },
+        { choices: [{ index: 0, delta: { content: '' }, finish_reason: 'content_filter' }] },
+        { usage: { completion_tokens: 900, completion_tokens_details: { reasoning_tokens: 840 } }, credits_consumed: 0.04 },
+    ];
+    const geminiBlocked = [
+        { candidates: [{ content: { role: 'model', parts: [{ text: SECRET, thought: true }] } }] },
+        { candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'PROHIBITED_CONTENT' }], usageMetadata: { candidatesTokenCount: 0, thoughtsTokenCount: 120 } },
+    ];
+    // Kie.ai: an error body (HTTP 200) instead of a stream.
+    const kieError = { rawBody: '{"code":500,"msg":"Server exception, please try again later"}' };
+    st.queueServerReplies(blocked, geminiBlocked, kieError, toolCallStream(toolArgs(REPLY)));
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await st.settle();
+    st.internals.flushSummary();
+    const joined = st.internals.getLogEntries().join('\n');
+    assert.match(joined, /no call \(empty or blocked\) \(openai\) \[events 3, finish content_filter, reasoning 19 chars, output tokens 900 \(reasoning 840\), credits 0\.04, fields /);
+    assert.match(joined, /fields [^\n]*choices\[\]\.delta\.reasoning_content/);
+    assert.match(joined, /finish PROHIBITED_CONTENT, reasoning 19 chars, output tokens 0 \(reasoning 120\)/);
+    assert.match(joined, /not a stream \(JSON body\).*error code 500: Server exception/);
+    assert.ok(!joined.includes(SECRET), 'no reasoning text in the log');
+    assert.equal(lastChar(st).mes, REPLY);
+});
+
+await test('retry / log: the last attempt is described too (debug on)', async () => {
+    const st = await freshChat({ settings: { debug: true, retryMax: 1 } });
+    const blocked = [{ choices: [{ index: 0, delta: { content: '' }, finish_reason: 'content_filter' }] }];
+    st.queueServerReplies(blocked, blocked);
+    await st.generateStreaming('normal', null, { viaFetch: true });
+    await new Promise(r => setTimeout(r, 20));
+    const joined = st.internals.getLogEntries().join('\n');
+    assert.match(joined, /last attempt: no call \(empty or blocked\) \[events 1, finish content_filter/);
+    assert.equal(st.serverRequests.length, 2);
 });
 
 await test('version / EXTENSION_VERSION matches manifest.json', async () => {
