@@ -110,8 +110,10 @@ function createToolManager() {
         }
 
         // Function calling as configured (settings default to the current ones).
+        // As in 1.19: function calling on, and a post-processing type that keeps tools.
         static isToolCallingSupported(settings = null) {
-            return settings ? settings.function_calling !== false : true;
+            if (!settings) return true;
+            return settings.function_calling !== false && ['', 'merge_tools', 'semi_tools', 'strict_tools'].includes(settings.custom_prompt_post_processing ?? '');
         }
 
         static getRequestTools() {

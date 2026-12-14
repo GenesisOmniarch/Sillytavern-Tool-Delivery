@@ -931,6 +931,38 @@ await test('extension requests / sent as they are when delivery is off', async (
     }
 });
 
+await test('extension requests / a post-processing type without tools does not stop write_reply when there is no tool history', async () => {
+    for (const type of ['strict', 'merge', 'semi', 'single']) {
+        const st = await createSillyTavern({ settings: { debug: true } });
+        st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+        const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, custom_prompt_post_processing: type }, false);
+        const body = sentBody(st);
+        assert.deepEqual(body.tools.map(t => t.function.name), ['write_reply'], type);
+        assert.equal(body.custom_prompt_post_processing, type, 'the request keeps its own type');
+        assert.equal(data.choices[0].message.content, REPLY);
+    }
+});
+
+await test('extension requests / with earlier tool calls, a post-processing type without tools is named as the reason', async () => {
+    const st = await createSillyTavern({ settings: { debug: true } });
+    st.setServerReply(contentResponse(REPLY));
+    const messages = [
+        { role: 'user', content: 'task' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'x', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    ];
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages, custom_prompt_post_processing: 'strict' }, false);
+    assert.ok(!('tools' in sentBody(st)));
+    assert.ok(st.internals.getLogEntries().some(l => /sent without write_reply \(Prompt Post-Processing "strict" removes tool calls/.test(l)));
+});
+
+await test('extension requests / function calling off is named as the reason', async () => {
+    const st = await createSillyTavern({ settings: { debug: true }, chatCompletionSettings: { function_calling: false } });
+    st.setServerReply(contentResponse(REPLY));
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.ok(st.internals.getLogEntries().some(l => /sent without write_reply \(function calling is off \(Enable function calling/.test(l)));
+});
+
 await test('extension requests / a chat reply afterwards is still delivered', async () => {
     const st = await freshChat();
     st.setServerReply(toolCallStream(toolArgs('scene edits')));

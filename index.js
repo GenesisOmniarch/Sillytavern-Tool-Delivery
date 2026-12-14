@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.3';
+const EXTENSION_VERSION = '0.5.4';
 
 const defaultSettings = {
     enabled: true,
@@ -1527,22 +1527,42 @@ function getExternalSkipReason(request) {
     const ctx = getCtx();
     const toolManager = ctx.ToolManager ?? SillyTavern.ToolManager;
     const connection = { ...(ctx.chatCompletionSettings ?? {}), chat_completion_source: request.chat_completion_source };
-    if (request.custom_prompt_post_processing !== undefined) {
-        connection.custom_prompt_post_processing = request.custom_prompt_post_processing;
+    if (!connection.function_calling) {
+        return 'function calling is off (Enable function calling in the AI Response Configuration)';
+    }
+    // SillyTavern refuses function calling with a Prompt Post-Processing
+    // type without "tools", because it turns earlier tool calls in the chat
+    // into plain text. The request's own type is what the server applies;
+    // a request without earlier tool calls (SceneVault, other extensions)
+    // loses nothing to it, so it is checked as "None" then.
+    const postProcessing = request.custom_prompt_post_processing;
+    if (postProcessing !== undefined) {
+        connection.custom_prompt_post_processing = hasToolHistory(request.messages) || POST_PROCESSING_WITH_TOOLS.includes(postProcessing)
+            ? postProcessing
+            : '';
     }
     if (typeof toolManager?.isToolCallingSupported === 'function') {
         try {
             if (!toolManager.isToolCallingSupported(connection, request.model)) {
-                return 'function calling is off or not supported for this connection';
+                if (!POST_PROCESSING_WITH_TOOLS.includes(connection.custom_prompt_post_processing ?? '')) {
+                    return `Prompt Post-Processing "${connection.custom_prompt_post_processing}" removes tool calls, and this request has earlier tool calls`;
+                }
+                return `SillyTavern reports no function calling for source ${request.chat_completion_source}, model ${request.model ?? 'unknown'} (main API ${ctx.mainApi ?? 'unknown'})`;
             }
         } catch (error) {
             logError('function calling check failed', error);
-            return 'function calling check failed';
+            return `function calling check failed: ${error?.message ?? error}`;
         }
-    } else if (!connection.function_calling) {
-        return 'function calling is off';
     }
     return null;
+}
+
+// Prompt Post-Processing types that keep tool calls ('' = None).
+const POST_PROCESSING_WITH_TOOLS = ['', 'merge_tools', 'semi_tools', 'strict_tools'];
+
+// Whether a prompt carries earlier tool calls or their results.
+function hasToolHistory(messages) {
+    return Array.isArray(messages) && messages.some(m => m?.role === 'tool' || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0));
 }
 
 // Adds write_reply and the tool_choice for the connection to a request.
