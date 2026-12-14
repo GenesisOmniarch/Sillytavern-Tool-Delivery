@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.5';
+const EXTENSION_VERSION = '0.5.6';
 
 const defaultSettings = {
     enabled: true,
@@ -1568,6 +1568,36 @@ function hasToolHistory(messages) {
     return Array.isArray(messages) && messages.some(m => m?.role === 'tool' || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0));
 }
 
+// The instruction that asks for the call in words. Relays that drop
+// tool_choice (Kie.ai) leave the call to the model; their own advice is a
+// hint in the prompt plus verification and retry. Chat replies get it from
+// the user's preset; requests from other extensions (SceneVault) carry
+// their own prompt, so it is added to them here.
+function getCallHint() {
+    const name = getSettings().toolName;
+    return `Your entire response must be a single ${name} call. Put the complete reply in its text argument, written exactly as instructed above — all format rules apply inside the text argument, unchanged. Output nothing outside the call.`;
+}
+
+// Puts the call hint at the end of the prompt: into the last user message,
+// or as a new user message. Returns whether it was added.
+function addCallHint(request) {
+    if (!Array.isArray(request.messages)) {
+        return false;
+    }
+    const hint = getCallHint();
+    const messages = request.messages.slice();
+    const last = messages.at(-1);
+    if (last?.role === 'user' && typeof last.content === 'string') {
+        messages[messages.length - 1] = { ...last, content: `${last.content}\n\n${hint}` };
+    } else if (last?.role === 'user' && Array.isArray(last.content)) {
+        messages[messages.length - 1] = { ...last, content: [...last.content, { type: 'text', text: hint }] };
+    } else {
+        messages.push({ role: 'user', content: hint });
+    }
+    request.messages = messages;
+    return true;
+}
+
 // Adds write_reply and the tool_choice for the connection to a request.
 function addDeliveryTool(request) {
     const settings = getSettings();
@@ -1856,7 +1886,8 @@ function installRequestServiceOverride() {
             return vanillaSendRequest.call(self, request, extractData, signal);
         }
         addDeliveryTool(request);
-        log(`${label}: source=${request.chat_completion_source}, model=${request.model ?? 'unknown'}, ${request.stream ? 'streaming' : 'non-streaming'}, tool_choice ${JSON.stringify(request.tool_choice)}`);
+        const hinted = isForcedChoice(request.tool_choice) && addCallHint(request);
+        log(`${label}: source=${request.chat_completion_source}, model=${request.model ?? 'unknown'}, ${request.stream ? 'streaming' : 'non-streaming'}, tool_choice ${JSON.stringify(request.tool_choice)}${hinted ? ', call hint added' : ''}`);
         if (request.stream) {
             return sendExternalStream(request, signal, label, record);
         }
