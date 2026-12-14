@@ -1535,7 +1535,10 @@ function getExternalSkipReason(request) {
     // into plain text. The request's own type is what the server applies;
     // a request without earlier tool calls (SceneVault, other extensions)
     // loses nothing to it, so it is checked as "None" then.
-    const postProcessing = request.custom_prompt_post_processing;
+    // Connection profiles store "None" as 'none' (the /prompt-post-processing
+    // command's value), which SillyTavern's own check does not take for None.
+    const rawPostProcessing = request.custom_prompt_post_processing;
+    const postProcessing = rawPostProcessing === 'none' || rawPostProcessing === null ? '' : rawPostProcessing;
     if (postProcessing !== undefined) {
         connection.custom_prompt_post_processing = hasToolHistory(request.messages) || POST_PROCESSING_WITH_TOOLS.includes(postProcessing)
             ? postProcessing

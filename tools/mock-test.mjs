@@ -932,7 +932,7 @@ await test('extension requests / sent as they are when delivery is off', async (
 });
 
 await test('extension requests / a post-processing type without tools does not stop write_reply when there is no tool history', async () => {
-    for (const type of ['strict', 'merge', 'semi', 'single']) {
+    for (const type of ['none', 'strict', 'merge', 'semi', 'single']) {
         const st = await createSillyTavern({ settings: { debug: true } });
         st.setServerReply(toolCallResponse(toolArgs(REPLY)));
         const data = await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, custom_prompt_post_processing: type }, false);
@@ -941,6 +941,19 @@ await test('extension requests / a post-processing type without tools does not s
         assert.equal(body.custom_prompt_post_processing, type, 'the request keeps its own type');
         assert.equal(data.choices[0].message.content, REPLY);
     }
+});
+
+await test('extension requests / a profile\'s "None" (stored as \'none\') keeps write_reply, also with tool history', async () => {
+    const st = await createSillyTavern({ settings: { debug: true } });
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    const messages = [
+        { role: 'user', content: 'task' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'x', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+    ];
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages, custom_prompt_post_processing: 'none' }, false);
+    assert.deepEqual(sentBody(st).tools.map(t => t.function.name), ['write_reply']);
+    assert.equal(globalThis.ToolDelivery.lastRequest('SceneVault').writeReply, true);
 });
 
 await test('extension requests / with earlier tool calls, a post-processing type without tools is named as the reason', async () => {

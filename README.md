@@ -79,7 +79,7 @@ SceneVault の推敲のように、拡張機能がチャットの外で送るリ
 
 - 対応している拡張機能（SceneVault 1.9.0 以降）は、リクエストに目印を付けて送ります。この拡張がそれを見て `write_reply` と `tool_choice` を付け、返ってきた呼び出しから本文を取り出して、通常テキストとしてその拡張機能に返します
 - 設定はチャットと共通です（有効/無効・呼び出しの強制・救済）。「Enable function calling」がOFFの接続や、この拡張を無効にしているときは、目印を外して普通に送ります（素通し）。素通しにしたときは、その理由をデバッグログに `sent without write_reply (理由)` として記録します
-- 接続プロファイルやプリセットの「Prompt Post-Processing」が tools なしの種類（Strict・Merge など）でも、リクエストに過去のtool呼び出しがなければ `write_reply` を付けます。この設定が変えるのは会話の中の過去のtool呼び出しだけで、SceneVault などのリクエストには影響しないためです（0.5.4 から）
+- 接続プロファイル経由のリクエストにも `write_reply` を付けます。0.5.3 以前は、プロファイルの「Prompt Post-Processing: None」が `none` という値で保存されるのを SillyTavern の判定が None と認めないため、プロファイル経由のリクエストを素通しにしていました（ログに `function calling is off or not supported for this connection`）。0.5.4 から直っています。また、tools なしの種類（Strict・Merge など）でも、リクエストに過去のtool呼び出しがなければ付けます（この設定が変えるのは会話の中の過去のtool呼び出しだけのため）
 - 取り出した本文はチャットには書き込まず、後処理（Regex・トリム）も掛けません。呼び出し元の拡張機能がそのまま受け取ります
 - デバッグログには `request from SceneVault #1: delivered (...)` のように、呼び出し元と結果だけを記録します（本文は記録しません）
 - 対応している接続先の形式はチャットと同じです（OpenAI互換・Claude・Gemini・Cohere。Cohereはストリーミングにも対応）。Geminiの `MALFORMED_FUNCTION_CALL` からの救済もストリーミング時に効きます
