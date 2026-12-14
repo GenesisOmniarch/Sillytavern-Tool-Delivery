@@ -973,7 +973,7 @@ await test('extension requests / with earlier tool calls, a post-processing type
     assert.equal(globalThis.ToolDelivery.lastRequest('Other'), null);
     st.setServerReply(toolCallResponse(toolArgs(REPLY)));
     await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
-    assert.deepEqual({ ...globalThis.ToolDelivery.lastRequest('SceneVault') }, { id: last.id + 1, writeReply: true, reason: null });
+    assert.deepEqual({ ...globalThis.ToolDelivery.lastRequest('SceneVault') }, { id: last.id + 1, writeReply: true, reason: null, retry: null });
 });
 
 await test('extension requests / function calling off is named as the reason', async () => {
@@ -1215,7 +1215,25 @@ await test('retry / log: giving up describes the last attempt', async () => {
 
 const KIE_ERROR = { rawBody: '{"code":500,"msg":"Network error, please try again later."}' };
 
-await test('retry / connection errors: waits, then drops tool_choice, then the call comes', async () => {
+await test('retry / extension stream: when it gives up, the caller gets what the attempts came back with', async () => {
+    const st = await createSillyTavern({ settings: { debug: true, retryMax: 1 } });
+    const blocked = [{ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }], usage: { completion_tokens: 0, completion_tokens_details: { reasoning_tokens: 4745 } }, credits_consumed: 4.86 }];
+    st.queueServerReplies(KIE_ERROR, blocked, blocked);
+    const chunks = [];
+    for await (const chunk of (await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false))()) chunks.push(chunk);
+    assert.equal(st.serverRequests.length, 3);
+    for (const r of st.serverRequests) assert.equal(r.body.tool_choice, 'required');
+    const status = chunks.at(-1).toolDelivery;
+    assert.equal(status.delivered, false);
+    assert.equal(status.retry.attempts, 3);
+    assert.deepEqual([...status.retry.last.finish], ['content_filter']);
+    assert.equal(status.retry.last.outputTokens, 0);
+    assert.equal(status.retry.last.reasoningTokens, 4745);
+    assert.match(status.retry.history[0].errors[0], /code 500: Network error/);
+    assert.deepEqual(globalThis.ToolDelivery.lastRequest('SceneVault').retry, status.retry);
+});
+
+await test('retry / connection errors: waits, keeps tool_choice, then the call comes', async () => {
     const st = await freshChat({ settings: { debug: true } });
     st.queueServerReplies(KIE_ERROR, KIE_ERROR, toolCallStream(toolArgs(REPLY)));
     await st.generateStreaming('normal', null, { viaFetch: true });
@@ -1223,13 +1241,14 @@ await test('retry / connection errors: waits, then drops tool_choice, then the c
     assert.equal(st.serverRequests.length, 3);
     assert.equal(st.serverRequests[0].body.tool_choice, 'required');
     assert.equal(st.serverRequests[1].body.tool_choice, 'required', 'first resend unchanged');
-    assert.ok(!('tool_choice' in st.serverRequests[2].body), 'second resend without tool_choice');
+    assert.equal(st.serverRequests[2].body.tool_choice, 'required', 'tool_choice is never dropped');
     assert.deepEqual(st.serverRequests[2].body.tools.map(t => t.function.name), ['write_reply'], 'write_reply stays');
     assert.equal(lastChar(st).mes, REPLY);
     st.internals.flushSummary();
     const joined = st.internals.getLogEntries().join('\n');
     assert.match(joined, /connection error before generating \(openai\) \[.*error code 500: Network error.*\]; sending again in 0\.001s \(connection error 1\/4\)/);
-    assert.match(joined, /sending again in 0\.001s, without tool_choice from now on \(connection error 2\/4\)/);
+    assert.match(joined, /sending again in 0\.001s \(connection error 2\/4\)/);
+    assert.doesNotMatch(joined, /without tool_choice/);
 });
 
 await test('retry / connection errors have their own budget', async () => {

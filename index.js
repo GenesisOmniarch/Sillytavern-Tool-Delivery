@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.4';
+const EXTENSION_VERSION = '0.5.5';
 
 const defaultSettings = {
     enabled: true,
@@ -1734,9 +1734,14 @@ function getStreamedSources(collected) {
 //   kind:      'complete', 'truncated' or 'malformed' (salvaged), else null
 //   seen:      a write_reply call came (it may have held no usable text)
 //   forced:    tool_choice forced a call
-function getDeliveryStatus(result, sources, forced) {
+function getDeliveryStatus(result, sources, forced, outcome = null) {
     const delivered = result.text !== null;
-    return { delivered, kind: delivered ? result.kind : null, seen: sources.length > 0, forced };
+    const status = { delivered, kind: delivered ? result.kind : null, seen: sources.length > 0, forced };
+    // Verify & retry gave up: what the attempts came back with.
+    if (outcome) {
+        status.retry = outcome;
+    }
+    return status;
 }
 
 function isForcedChoice(toolChoice) {
@@ -1750,7 +1755,7 @@ function isForcedChoice(toolChoice) {
 // is not passed on (callers append what they receive, so a switch from plain
 // text to the call's text would mix the two); it is given only at the end,
 // when no call came.
-async function sendExternalStream(request, signal, label) {
+async function sendExternalStream(request, signal, label, record = null) {
     const forced = isForcedChoice(request.tool_choice);
     const response = await fetch(CHAT_COMPLETION_URL, {
         method: 'POST',
@@ -1763,6 +1768,10 @@ async function sendExternalStream(request, signal, label) {
         const text = await response.text();
         streamModules.tryParseStreamingError(response, text, { quiet: true });
         throw new Error(`Got response status ${response.status}`);
+    }
+    const outcome = response.toolDeliveryOutcome ?? null;
+    if (record && outcome) {
+        record.retry = outcome;
     }
     const eventStream = new streamModules.EventSourceStream();
     response.body.pipeThrough(eventStream);
@@ -1799,12 +1808,12 @@ async function sendExternalStream(request, signal, label) {
                     text: result.text ?? (forced ? '' : plain),
                     swipes: [],
                     state,
-                    toolDelivery: getDeliveryStatus(result, sources, forced),
+                    toolDelivery: getDeliveryStatus(result, sources, forced, outcome),
                 };
             }
             if (forced && result.text === null && sources.length === 0 && plain !== '') {
                 // A forced call never came: the model's plain text is the reply.
-                yield { text: plain, swipes: [], state, toolDelivery: getDeliveryStatus(result, sources, forced) };
+                yield { text: plain, swipes: [], state, toolDelivery: getDeliveryStatus(result, sources, forced, outcome) };
             }
         } finally {
             if (result.text !== null) {
@@ -1840,7 +1849,8 @@ function installRequestServiceOverride() {
         delete request[REQUEST_FLAG];
         const label = `request from ${caller} #${++externalCounter}`;
         const skipReason = getExternalSkipReason(request);
-        lastExternalRequests.set(caller, Object.freeze({ id: externalCounter, writeReply: !skipReason, reason: skipReason }));
+        const record = { id: externalCounter, writeReply: !skipReason, reason: skipReason, retry: null };
+        lastExternalRequests.set(caller, record);
         if (skipReason) {
             log(`${label}: sent without write_reply (${skipReason})`);
             return vanillaSendRequest.call(self, request, extractData, signal);
@@ -1848,7 +1858,7 @@ function installRequestServiceOverride() {
         addDeliveryTool(request);
         log(`${label}: source=${request.chat_completion_source}, model=${request.model ?? 'unknown'}, ${request.stream ? 'streaming' : 'non-streaming'}, tool_choice ${JSON.stringify(request.tool_choice)}`);
         if (request.stream) {
-            return sendExternalStream(request, signal, label);
+            return sendExternalStream(request, signal, label, record);
         }
         const json = await vanillaSendRequest.call(self, request, false, signal);
         return finishExternalResponse(json, extractData, label, isForcedChoice(request.tool_choice));
@@ -1874,9 +1884,13 @@ function exposePublicApi() {
         // connection are checked per request.)
         acceptsRequests: () => requestHookInstalled && getSettings().enabled !== false,
         // How the last marked request of a caller was sent:
-        // { id, writeReply, reason } (reason: why write_reply was not added),
-        // or null when there was none.
-        lastRequest: caller => lastExternalRequests.get(String(caller ?? '')) ?? null,
+        // { id, writeReply, reason, retry } (reason: why write_reply was not
+        // added; retry: what the attempts came back with when verify & retry
+        // gave up, streaming), or null when there was none.
+        lastRequest: (caller) => {
+            const record = lastExternalRequests.get(String(caller ?? ''));
+            return record ? Object.freeze({ ...record }) : null;
+        },
     });
 }
 
@@ -2155,6 +2169,20 @@ function describeAttempt(info) {
     return ` [${parts.join(', ')}]`;
 }
 
+// One attempt's result as the provider gave it: finish / block reasons,
+// errors, tokens (what callers show; no reply text).
+function summarizeAttempt(result) {
+    const info = result.info;
+    return Object.freeze({
+        verdict: result.verdict,
+        finish: info ? [...info.finish] : [],
+        block: info ? [...info.block] : [],
+        errors: info ? info.errors.slice(0, 2) : (result.error ? [String(result.error?.message ?? result.error)] : []),
+        outputTokens: info?.tokens?.out ?? null,
+        reasoningTokens: info?.tokens?.reasoning ?? null,
+    });
+}
+
 function copyResponse(response, body) {
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
@@ -2289,26 +2317,14 @@ function abortableDelay(ms, signal) {
     });
 }
 
-// The request body without tool_choice, or null when it has none.
-function withoutToolChoice(body) {
-    try {
-        const data = JSON.parse(body);
-        if (!Object.hasOwn(data, 'tool_choice')) {
-            return null;
-        }
-        delete data.tool_choice;
-        return JSON.stringify(data);
-    } catch {
-        return null;
-    }
-}
-
 async function fetchWithRetry(originalFetch, input, init, request) {
     const limit = getRetryLimit();
     const label = `retry check #${++retryCounter}`;
     const outer = init.signal ?? null;
-    let body = init.body;
+    const body = init.body;
     let noCallRetries = 0;
+    // What each attempt came back with, for the caller (lastRequest / status).
+    const history = [];
     let errorRetries = 0;
     for (let attempt = 0; ; attempt++) {
         if (outer?.aborted) {
@@ -2342,29 +2358,23 @@ async function fetchWithRetry(originalFetch, input, init, request) {
         const providerError = isProviderError(result);
         const reason = (RETRY_REASONS[result.verdict] ?? result.verdict) + (providerError ? ', connection error before generating' : '');
         const details = describeAttempt(result.info);
+        history.push(summarizeAttempt(result));
         if (providerError ? errorRetries >= ERROR_RETRY_DELAYS.length : noCallRetries >= limit) {
             logSummary(`${label}: ${reason} (${request.source})${details}; gave up after ${noCallRetries} resend(s) for no call and ${errorRetries} for connection errors, passed on as it is`);
+            const outcome = Object.freeze({ attempts: attempt + 1, last: history.at(-1), history: Object.freeze(history.slice()) });
             if (result.pass) {
-                return result.pass();
+                const passed = result.pass();
+                passed.toolDeliveryOutcome = outcome;
+                return passed;
             }
-            throw result.error;
+            throw Object.assign(result.error, { toolDeliveryOutcome: outcome });
         }
         result.discard?.();
         outer?.removeEventListener('abort', onAbort);
         controller.abort();
         if (providerError) {
             const wait = ERROR_RETRY_DELAYS[errorRetries++];
-            let change = '';
-            // The same error twice: send without tool_choice (relays that drop
-            // it lose nothing; a model that rejects it gets a request it takes).
-            if (errorRetries >= 2) {
-                const changed = withoutToolChoice(body);
-                if (changed !== null) {
-                    body = changed;
-                    change = ', without tool_choice from now on';
-                }
-            }
-            logSummary(`${label}: ${reason} (${request.source})${details}; sending again in ${wait / 1000}s${change} (connection error ${errorRetries}/${ERROR_RETRY_DELAYS.length})`);
+            logSummary(`${label}: ${reason} (${request.source})${details}; sending again in ${wait / 1000}s (connection error ${errorRetries}/${ERROR_RETRY_DELAYS.length})`);
             globalThis.toastr?.info?.(getUiText().errorRetryToast(wait / 1000, errorRetries, ERROR_RETRY_DELAYS.length));
             await abortableDelay(wait, outer);
         } else {

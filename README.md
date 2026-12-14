@@ -66,7 +66,7 @@ https://github.com/GenesisOmniarch/Sillytavern-Tool-Delivery
 - ストリーミングでは、最初に「呼び出し」か「普通の文章」が届いた時点で判断します。普通の文章なら、その時点で受信を打ち切って送り直すので、最後まで生成させるより使うクレジットが少なく済みます
 - 推論（思考）は判断に使いません。そのため、呼び出しか普通の文章が届くまでは、推論も画面に表示されません（判断のあとにまとめて表示されます）
 - 上限回数まで送り直しても呼び出しが返らなければ、最後の応答をそのまま渡します（普通の文章ならそのまま表示、止められていれば今までどおり空やエラーになります）
-- **接続先のエラー**（Kie.ai の `{"code": 500, "msg": "Network error..."}` のように、何も生成される前に返るエラー）は、上の上限回数とは別に、最大4回まで送り直します。すぐには送らず、2秒・4秒・6秒・8秒と待ってから送ります（一時的な障害のため）。同じエラーが2回続いたら、それ以降は `tool_choice` を外して送ります（`tool_choice` を受け付けないモデル向け。`write_reply` は付けたままです。Kie.ai はもともと `tool_choice` を無視するので、外しても何も変わりません）。Kie.ai はこのエラーにクレジットを付けていないため、送り直しても料金はかからないと考えられます
+- **接続先のエラー**（Kie.ai の `{"code": 500, "msg": "Network error..."}` のように、何も生成される前に返るエラー）は、上の上限回数とは別に、最大4回まで送り直します。すぐには送らず、2秒・4秒・6秒・8秒と待ってから送ります（一時的な障害のため）。送り直しでも `tool_choice`（強制）はそのまま付けます（0.5.3 では2回目のエラーから外していましたが、0.5.5 でやめました）。Kie.ai はこのエラーにクレジットを付けていないため、送り直しても料金はかからないと考えられます
 - HTTP エラー（キーの誤り、利用制限、サーバーの不調など）は、呼び出しとは関係がないので送り直さず、そのまま渡します。Kie.ai のように HTTP 200 でエラー内容を返す接続先では、そのエラーは「呼び出しが返らなかった」とみなして送り直します
 - 送り直すたびに、画面の右上に「送り直しています（1/3）」のような通知が出ます。デバッグログにも理由と回数を記録します（本文は記録しません）
 - デバッグログには、送り直した応答ごとに「何が返ってきたか」も記録します: 受け取ったイベント数、終了理由（`content_filter`・`PROHIBITED_CONTENT` など）、ブロック理由、思考の文字数、出力トークン数、Kie.ai が報告した消費クレジット（`credits`）、エラーコード、届いた項目の名前（値は記録しません）。デバッグログがオンのときは、最後にそのまま渡した応答についても同じ内容を記録します
@@ -86,7 +86,7 @@ SceneVault の推敲のように、拡張機能がチャットの外で送るリ
 - 呼び出しを強制しているとき（既定）、ストリーミング中は `write_reply` の本文だけを渡し、呼び出しの前にモデルが書いた通常テキストは渡しません（呼び出し元の表示で2つが混ざらないようにするため）。最後まで呼び出しが来なかったときだけ、終わりに通常テキストを渡します
 - 呼び出し元には結果の情報（`toolDelivery`／`tool_delivery`）も渡します。応答が途中で切れて本文を取り出せなかったときなどに、呼び出し元が正しい理由を表示できます
 
-拡張機能の開発者向け: `globalThis.ToolDelivery`（`apiVersion: 1`）の `acceptsRequests()` が `true` のとき、`ChatCompletionService.sendRequest` に渡すリクエスト（接続プロファイル経由なら `ConnectionManagerRequestService.sendRequest` の `overridePayload`）に `tool_delivery: { caller: '拡張機能名' }` を入れてください。戻り値の形は `ChatCompletionService.sendRequest` と同じです。`lastRequest('拡張機能名')` で、その拡張の直近のリクエストに `write_reply` を付けたかどうかと、付けなかった理由（`{ id, writeReply, reason }`）が分かります（0.5.4 から）。詳しくは `docs/SPEC.md` の14章を参照してください。
+拡張機能の開発者向け: `globalThis.ToolDelivery`（`apiVersion: 1`）の `acceptsRequests()` が `true` のとき、`ChatCompletionService.sendRequest` に渡すリクエスト（接続プロファイル経由なら `ConnectionManagerRequestService.sendRequest` の `overridePayload`）に `tool_delivery: { caller: '拡張機能名' }` を入れてください。戻り値の形は `ChatCompletionService.sendRequest` と同じです。`lastRequest('拡張機能名')` で、その拡張の直近のリクエストに `write_reply` を付けたかどうかと、付けなかった理由（`{ id, writeReply, reason, retry }`）が分かります（0.5.4 から）。確認・やり直しが上限で諦めたとき（ストリーミング）は、`retry` と、ストリームの `toolDelivery.retry` に、各回の終了理由（`content_filter` など）・エラー・トークン数が入ります（0.5.5 から）。詳しくは `docs/SPEC.md` の14章を参照してください。
 
 ## Geminiでの動作
 
