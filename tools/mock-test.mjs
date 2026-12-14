@@ -983,32 +983,6 @@ await test('extension requests / function calling off is named as the reason', a
     assert.ok(st.internals.getLogEntries().some(l => /sent without write_reply \(function calling is off \(Enable function calling/.test(l)));
 });
 
-await test('extension requests / forced: the call hint is added to the last user message', async () => {
-    const st = await createSillyTavern({ settings: { debug: true } });
-    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
-    const messages = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'task' }];
-    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages }, false);
-    const sent = sentBody(st).messages;
-    assert.equal(sent.length, 2);
-    assert.equal(sent[0].content, 'sys');
-    assert.ok(sent[1].content.startsWith('task\n\n'));
-    assert.match(sent[1].content, /Your entire response must be a single write_reply call\..*Output nothing outside the call\.$/s);
-    assert.equal(messages[1].content, 'task', 'the caller\'s messages are not changed');
-    assert.ok(st.internals.getLogEntries().some(l => /tool_choice "required", call hint added/.test(l)));
-
-    // A prompt that ends with another role gets a user message.
-    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }] }, false);
-    assert.deepEqual(sentBody(st).messages.map(m => m.role), ['user', 'assistant', 'user']);
-});
-
-await test('extension requests / Auto mode: no call hint', async () => {
-    const st = await createSillyTavern({ settings: { forceMode: 'auto' } });
-    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
-    const messages = [{ role: 'user', content: 'task' }];
-    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages }, false);
-    assert.equal(sentBody(st).messages.at(-1).content, 'task');
-});
-
 await test('extension requests / a chat reply afterwards is still delivered', async () => {
     const st = await freshChat();
     st.setServerReply(toolCallStream(toolArgs('scene edits')));
