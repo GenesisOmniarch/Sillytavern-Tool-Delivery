@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.5';
+const EXTENSION_VERSION = '0.5.7';
 
 const defaultSettings = {
     enabled: true,
