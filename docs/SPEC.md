@@ -18,7 +18,9 @@
 
 1. `tools` に `write_reply` を1件登録する（STのfunction calling経由）。
    - description: 返答全文をtext引数へ書くための納品用関数である旨。文脈を関数のdescriptionへ移す方式（context wrapping）は使わない。キャッシュ可能なプレフィックスが壊れるため。
-   - parameters: `{ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }`。フィールドはtext単独に絞る。
+   - parameters: `{ "type": "object", "properties": { "scene_state": { "type": "string", "enum": ["continuing"] }, "continuity": { "type": "string" }, "text": { "type": "string" } }, "required": ["scene_state", "continuity", "text"] }`（0.5.9 以降）。
+   - 欄の順番は意図したもの。先頭の scene_state を "continuing" に固定し、continuity に現在の場面を1行書かせてから text を書かせることで、呼び出しを始めた時点で「場面の続き」を既定にする（prefill の代わり）。
+   - 読むのは text だけ。scene_state と continuity は表示も保存もしない。欠けていても text があれば受け取る。
 2. 強制呼び出しを設定する。既定は `tool_choice: "required"`（Force any tool）。設定で関数名指定 `tool_choice: {"type":"function","function":{"name":"write_reply"}}` に切り替えられる（上流が受けない場合は required に戻す）。
    - 接続先がClaude（`chat_completion_source: "claude"`）の場合、STのサーバーは `tool_choice` を `{ type: <値> }` に包んでAnthropicへ送る。オブジェクトや `"required"` は不正な形になるため、どちらの強制モードでも文字列 `"any"` を送る（関数名指定はこの経路では表現できない）。
    - Gemini（`makersuite` / `vertexai`）では、STのサーバーが関数名指定を `functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["write_reply"] }` に、`"required"` を `mode: "ANY"` に変換する。拡張は既定の形のまま送る。

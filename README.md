@@ -1,6 +1,6 @@
 # Tool Delivery
 
-モデルに返答全文を `write_reply` 関数の `text` 引数へ書かせ、拡張がその引数を通常のメッセージ本文へ戻す方式のSillyTavern拡張です。履歴にはfunction callを残さず、変換後のテキストだけを残します。モデルがtoolを使わず通常テキストで書いた場合は、そのまま素通しします。
+モデルに返答全文を `write_reply` 関数の `text` 引数へ書かせ、拡張がその引数を通常のメッセージ本文へ戻す方式のSillyTavern拡張です。`write_reply` には `text` の前に `scene_state`（"continuing" 固定）と `continuity`（現在の場面を1行）の欄があり、モデルが場面の続きとして本文を書き始めるようにしています（prefill の代わり）。この2欄は表示も保存もしません。履歴にはfunction callを残さず、変換後のテキストだけを残します。モデルがtoolを使わず通常テキストで書いた場合は、そのまま素通しします。
 
 ## インストール
 

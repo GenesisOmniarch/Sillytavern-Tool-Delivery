@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.8';
+const EXTENSION_VERSION = '0.5.9';
 
 const defaultSettings = {
     enabled: true,
@@ -599,11 +599,10 @@ function parseMalformedCall(message, toolName) {
         return null;
     }
     const rest = message.slice(nameIndex + toolName.length);
-    const keyMatch = /(?:^|[\s({,])["']?text["']?\s*[:=]\s*/.exec(rest);
-    if (!keyMatch) {
+    const start = findTextArgument(rest);
+    if (start < 0) {
         return null;
     }
-    const start = keyMatch.index + keyMatch[0].length;
     for (const quote of ['"""', "'''", '"', "'"]) {
         if (rest.startsWith(quote, start)) {
             const str = readPythonString(rest, start + quote.length, quote);
@@ -618,6 +617,51 @@ function parseMalformedCall(message, toolName) {
             : { text: rest.slice(bodyStart, end), complete: true };
     }
     return null;
+}
+
+// Where the value of the text argument starts in a call written as code
+// (after the tool name), or -1. Other arguments (continuity…) come before it;
+// their string values are skipped, so a "text" inside them is never taken
+// for the argument.
+function findTextArgument(rest) {
+    const key = /text\s*[:=]\s*/y;
+    const quotedKey = /\s*[:=]\s*/y;
+    let i = 0;
+    while (i < rest.length) {
+        if (rest.startsWith(GEMINI_STRING_DELIMITER, i)) {
+            const end = rest.indexOf(GEMINI_STRING_DELIMITER, i + GEMINI_STRING_DELIMITER.length);
+            if (end < 0) {
+                return -1;
+            }
+            i = end + GEMINI_STRING_DELIMITER.length;
+            continue;
+        }
+        const quote = ['"""', "'''", '"', "'"].find(q => rest.startsWith(q, i));
+        if (quote) {
+            const str = readPythonString(rest, i + quote.length, quote);
+            if (!str.complete) {
+                return -1;
+            }
+            if (str.value === 'text') {
+                quotedKey.lastIndex = str.end;
+                const m = quotedKey.exec(rest);
+                if (m) {
+                    return str.end + m[0].length;
+                }
+            }
+            i = str.end;
+            continue;
+        }
+        if (i === 0 || /[\s({,]/.test(rest[i - 1])) {
+            key.lastIndex = i;
+            const m = key.exec(rest);
+            if (m) {
+                return i + m[0].length;
+            }
+        }
+        i++;
+    }
+    return -1;
 }
 
 // String-only convenience wrapper (salvage always on).
@@ -1287,19 +1331,32 @@ function installToolManagerOverrides() {
     }
 }
 
-const DELIVERY_TOOL_DESCRIPTION = 'Deliver your complete reply. Put the entire reply text, in full, into the text argument. This is the only channel for your reply.';
+const DELIVERY_TOOL_DESCRIPTION = 'Deliver your complete reply. Fill in scene_state and continuity first, then put the entire reply text, in full, into the text argument. This is the only channel for your reply.';
 
+// The fields come in this order on purpose: the first one is fixed to
+// "continuing" and the second is one short line, so that by the time the
+// model writes text it has already committed to continuing the scene (in
+// place of a prefill). Only text is read; the other fields are never shown
+// or stored.
 function getDeliveryToolParameters() {
     return {
         $schema: 'http://json-schema.org/draft-04/schema#',
         type: 'object',
         properties: {
+            scene_state: {
+                type: 'string',
+                enum: ['continuing'],
+            },
+            continuity: {
+                type: 'string',
+                description: 'One short line: where the scene stands now.',
+            },
             text: {
                 type: 'string',
-                description: 'The complete reply text, exactly as it should appear in the chat.',
+                description: 'The complete reply, exactly as instructed.',
             },
         },
-        required: ['text'],
+        required: ['scene_state', 'continuity', 'text'],
     };
 }
 

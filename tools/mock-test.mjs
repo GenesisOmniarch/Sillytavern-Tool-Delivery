@@ -170,6 +170,8 @@ await test('salvage / unit cases', async () => {
         ['{"meta":{"text":"偽物"},"text":"本物の途中', '本物の途中', false],
         ['{"note":"中に \\"text\\": \\"偽物\\" を含む","text":"本物', '本物', false],
         ['{"text":"', '', false],
+        ['{"scene_state":"continuing","continuity":"ここまで","text":"後ろの欄の本文"}', '後ろの欄の本文', true],
+        ['{"scene_state":"continuing","continuity":"text: と書いた行","text":"途中まで', '途中まで', false],
     ];
     for (const [raw, text, complete] of cases) {
         const result = parse(raw);
@@ -177,7 +179,7 @@ await test('salvage / unit cases', async () => {
         assert.equal(result.text, text, `text for ${JSON.stringify(raw)}`);
         assert.equal(result.complete, complete, `complete flag for ${JSON.stringify(raw)}`);
     }
-    for (const raw of ['', '   ', '{"other":"x"}', '{"other":"x', 'not json', '{"text":123}', null, undefined]) {
+    for (const raw of ['', '   ', '{"other":"x"}', '{"other":"x', 'not json', '{"text":123}', '{"scene_state":"continuing","continuity":"まだ書いて', null, undefined]) {
         assert.equal(parse(raw), null, `should yield nothing: ${JSON.stringify(raw)}`);
     }
     assert.equal(parse('{"text":"切断', { allowSalvage: false }), null, 'salvage off: truncated yields nothing');
@@ -469,7 +471,10 @@ await test('salvage / parseMalformedCall unit cases', async () => {
         ['print(default_api.write_reply(text="バックスラッシュで切断\\', 'バックスラッシュで切断', false],
         ['print(default_api.write_reply(text="\\u30', '', false],
         ['write_reply({"text": "JSON形式\\/本文"})', 'JSON形式/本文', true],
-        ['print(default_api.write_reply(note="text=偽物", text="本物"))', null, null],
+        ['print(default_api.write_reply(note="text=偽物", text="本物"))', '本物', true],
+        ['print(default_api.write_reply(scene_state="continuing", continuity="the text: so far", text="本文"))', '本文', true],
+        ['write_reply({"scene_state": "continuing", "continuity": "\\"text\\": 偽", "text": "JSONの本文"})', 'JSONの本文', true],
+        ['call:default_api:write_reply{scene_state:<ctrl46>continuing<ctrl46>,continuity:<ctrl46>text:偽<ctrl46>,text:<ctrl46>本文<ctrl46>}', '本文', true],
         ['call:default_api:write_reply{text:<ctrl46>途中', '途中', false],
     ];
     for (const [message, text, complete] of cases) {
@@ -941,6 +946,31 @@ await test('extension requests / a post-processing type without tools does not s
         assert.equal(body.custom_prompt_post_processing, type, 'the request keeps its own type');
         assert.equal(data.choices[0].message.content, REPLY);
     }
+});
+
+await test('schema / write_reply asks for scene_state, continuity, then text', async () => {
+    const st = await createSillyTavern({ settings: { debug: true } });
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages: [{ role: 'user', content: 'task' }] }, false);
+    const params = sentBody(st).tools.find(t => t.function.name === 'write_reply').function.parameters;
+    assert.deepEqual(Object.keys(params.properties), ['scene_state', 'continuity', 'text']);
+    assert.deepEqual(params.properties.scene_state.enum, ['continuing']);
+    assert.deepEqual(params.required, ['scene_state', 'continuity', 'text']);
+});
+
+await test('schema / only text reaches the chat', async () => {
+    const st = await freshChat();
+    const args = JSON.stringify({ scene_state: 'continuing', continuity: '夜の駅で別れた直後', text: REPLY });
+    await st.generateNonStreaming('normal', toolCallResponse(args));
+    await st.settle();
+    assert.equal(st.chat[1].mes, REPLY);
+    // The same arguments, streamed.
+    const st2 = await freshChat();
+    await st2.generateStreaming('normal', toolCallStream(args));
+    await st2.settle();
+    assert.equal(st2.chat[1].mes, REPLY);
+    assertCleanHistory(st, 2);
+    assert.equal(st.chat[1].mes, REPLY);
 });
 
 await test('extension requests / a profile\'s "None" (stored as \'none\') keeps write_reply, also with tool history', async () => {
