@@ -954,6 +954,13 @@ await test('extension requests / with earlier tool calls, a post-processing type
     await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false, messages, custom_prompt_post_processing: 'strict' }, false);
     assert.ok(!('tools' in sentBody(st)));
     assert.ok(st.internals.getLogEntries().some(l => /sent without write_reply \(Prompt Post-Processing "strict" removes tool calls/.test(l)));
+    const last = globalThis.ToolDelivery.lastRequest('SceneVault');
+    assert.equal(last.writeReply, false);
+    assert.match(last.reason, /Prompt Post-Processing "strict"/);
+    assert.equal(globalThis.ToolDelivery.lastRequest('Other'), null);
+    st.setServerReply(toolCallResponse(toolArgs(REPLY)));
+    await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: false }, false);
+    assert.deepEqual({ ...globalThis.ToolDelivery.lastRequest('SceneVault') }, { id: last.id + 1, writeReply: true, reason: null });
 });
 
 await test('extension requests / function calling off is named as the reason', async () => {

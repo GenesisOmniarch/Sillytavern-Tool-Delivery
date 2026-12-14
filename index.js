@@ -1837,6 +1837,7 @@ function installRequestServiceOverride() {
         delete request[REQUEST_FLAG];
         const label = `request from ${caller} #${++externalCounter}`;
         const skipReason = getExternalSkipReason(request);
+        lastExternalRequests.set(caller, Object.freeze({ id: externalCounter, writeReply: !skipReason, reason: skipReason }));
         if (skipReason) {
             log(`${label}: sent without write_reply (${skipReason})`);
             return vanillaSendRequest.call(self, request, extractData, signal);
@@ -1854,6 +1855,9 @@ function installRequestServiceOverride() {
     requestHookInstalled = true;
 }
 
+// The last marked request of each caller (for lastRequest()).
+const lastExternalRequests = new Map();
+
 // What other extensions see of this one: globalThis.ToolDelivery.
 function exposePublicApi() {
     globalThis.ToolDelivery = Object.freeze({
@@ -1866,6 +1870,10 @@ function exposePublicApi() {
         // Off when the extension is disabled. (Function calling and the
         // connection are checked per request.)
         acceptsRequests: () => requestHookInstalled && getSettings().enabled !== false,
+        // How the last marked request of a caller was sent:
+        // { id, writeReply, reason } (reason: why write_reply was not added),
+        // or null when there was none.
+        lastRequest: caller => lastExternalRequests.get(String(caller ?? '')) ?? null,
     });
 }
 
