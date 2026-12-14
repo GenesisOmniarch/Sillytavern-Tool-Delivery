@@ -86,7 +86,7 @@ SceneVault の推敲のように、拡張機能がチャットの外で送るリ
 - 呼び出しを強制しているとき（既定）、ストリーミング中は `write_reply` の本文だけを渡し、呼び出しの前にモデルが書いた通常テキストは渡しません（呼び出し元の表示で2つが混ざらないようにするため）。最後まで呼び出しが来なかったときだけ、終わりに通常テキストを渡します
 - 呼び出し元には結果の情報（`toolDelivery`／`tool_delivery`）も渡します。応答が途中で切れて本文を取り出せなかったときなどに、呼び出し元が正しい理由を表示できます
 
-拡張機能の開発者向け: `globalThis.ToolDelivery`（`apiVersion: 1`）の `acceptsRequests()` が `true` のとき、`ChatCompletionService.sendRequest` に渡すリクエスト（接続プロファイル経由なら `ConnectionManagerRequestService.sendRequest` の `overridePayload`）に `tool_delivery: { caller: '拡張機能名' }` を入れてください。戻り値の形は `ChatCompletionService.sendRequest` と同じです。`lastRequest('拡張機能名')` で、その拡張の直近のリクエストに `write_reply` を付けたかどうかと、付けなかった理由（`{ id, writeReply, reason, retry }`）が分かります（0.5.4 から）。確認・やり直しが上限で諦めたとき（ストリーミング）は、`retry` と、ストリームの `toolDelivery.retry` に、各回の終了理由（`content_filter` など）・エラー・トークン数が入ります（0.5.5 から）。詳しくは `docs/SPEC.md` の14章を参照してください。
+拡張機能の開発者向け: `globalThis.ToolDelivery`（`apiVersion: 1`）の `acceptsRequests()` が `true` のとき、`ChatCompletionService.sendRequest` に渡すリクエスト（接続プロファイル経由なら `ConnectionManagerRequestService.sendRequest` の `overridePayload`）に `tool_delivery: { caller: '拡張機能名' }` を入れてください。戻り値の形は `ChatCompletionService.sendRequest` と同じです。`lastRequest('拡張機能名')` で、その拡張の直近のリクエストに `write_reply` を付けたかどうかと、付けなかった理由（`{ id, writeReply, reason, retry }`）が分かります（0.5.4 から）。確認・やり直しが上限で諦めたとき（ストリーミング）は、`retry` と、ストリームの `toolDelivery.retry` に、各回の終了理由（`content_filter` など）・エラー・トークン数が入ります（0.5.5 から）。ストリーミングでは、呼び出しが来たときも `lastRequest().retry`（`delivered: true`）に、それまでの各回の結果と秒数（`seconds`）・待ち時間（`waitSeconds`）が入ります（0.5.8 から）。詳しくは `docs/SPEC.md` の14章を参照してください。
 
 ## Geminiでの動作
 

@@ -1233,6 +1233,27 @@ await test('retry / extension stream: when it gives up, the caller gets what the
     assert.deepEqual(globalThis.ToolDelivery.lastRequest('SceneVault').retry, status.retry);
 });
 
+await test('retry / extension stream: the caller learns the attempts before the call, with seconds and waits', async () => {
+    const st = await createSillyTavern({ settings: { debug: true } });
+    st.queueServerReplies(KIE_ERROR, contentStream('plain'), toolCallStream(toolArgs(REPLY)));
+    const chunks = [];
+    for await (const chunk of (await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false))()) chunks.push(chunk);
+    assert.equal(chunks.at(-1).text, REPLY);
+    assert.ok(!('retry' in chunks.at(-1).toolDelivery), 'delivered: no give-up report on the chunks');
+    const retry = globalThis.ToolDelivery.lastRequest('SceneVault').retry;
+    assert.equal(retry.attempts, 3);
+    assert.equal(retry.delivered, true);
+    assert.equal(retry.history.length, 2);
+    assert.equal(typeof retry.history[0].seconds, 'number');
+    assert.equal(retry.history[0].waitSeconds, 0.001);
+    assert.equal(retry.history[1].verdict, 'text');
+    assert.ok(!('waitSeconds' in retry.history[1]));
+
+    st.setServerReply(toolCallStream(toolArgs(REPLY)));
+    for await (const chunk of (await st.service.sendRequest({ ...BASE_REQUEST, ...FLAG, stream: true }, false))()) void chunk;
+    assert.deepEqual({ ...globalThis.ToolDelivery.lastRequest('SceneVault').retry, history: [] }, { attempts: 1, delivered: true, history: [] });
+});
+
 await test('retry / connection errors: waits, keeps tool_choice, then the call comes', async () => {
     const st = await freshChat({ settings: { debug: true } });
     st.queueServerReplies(KIE_ERROR, KIE_ERROR, toolCallStream(toolArgs(REPLY)));

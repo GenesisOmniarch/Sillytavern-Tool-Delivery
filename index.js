@@ -28,7 +28,7 @@
 
 const EXTENSION_NAME = 'tool_delivery';
 // Keep in sync with manifest.json (the mock test checks it).
-const EXTENSION_VERSION = '0.5.7';
+const EXTENSION_VERSION = '0.5.8';
 
 const defaultSettings = {
     enabled: true,
@@ -1738,7 +1738,7 @@ function getDeliveryStatus(result, sources, forced, outcome = null) {
     const delivered = result.text !== null;
     const status = { delivered, kind: delivered ? result.kind : null, seen: sources.length > 0, forced };
     // Verify & retry gave up: what the attempts came back with.
-    if (outcome) {
+    if (outcome && !outcome.delivered) {
         status.retry = outcome;
     }
     return status;
@@ -1770,7 +1770,7 @@ async function sendExternalStream(request, signal, label, record = null) {
         throw new Error(`Got response status ${response.status}`);
     }
     const outcome = response.toolDeliveryOutcome ?? null;
-    if (record && outcome) {
+    if (record) {
         record.retry = outcome;
     }
     const eventStream = new streamModules.EventSourceStream();
@@ -2171,10 +2171,12 @@ function describeAttempt(info) {
 
 // One attempt's result as the provider gave it: finish / block reasons,
 // errors, tokens (what callers show; no reply text).
-function summarizeAttempt(result) {
+function summarizeAttempt(result, seconds = null) {
     const info = result.info;
     return Object.freeze({
         verdict: result.verdict,
+        // From sending to the verdict (a stream is cancelled at that point).
+        seconds: seconds === null ? null : Math.round(seconds),
         finish: info ? [...info.finish] : [],
         block: info ? [...info.block] : [],
         errors: info ? info.errors.slice(0, 2) : (result.error ? [String(result.error?.message ?? result.error)] : []),
@@ -2333,6 +2335,7 @@ async function fetchWithRetry(originalFetch, input, init, request) {
         const controller = new AbortController();
         const onAbort = () => controller.abort(outer.reason);
         outer?.addEventListener('abort', onAbort, { once: true });
+        const attemptStart = Date.now();
         const response = await originalFetch.call(globalThis, input, { ...init, body, signal: controller.signal });
         if (!response.ok) {
             log(`${label}: HTTP ${response.status}, passed on (not retried)`);
@@ -2353,12 +2356,15 @@ async function fetchWithRetry(originalFetch, input, init, request) {
             } else {
                 log(`${label}: write_reply call came on the first attempt`);
             }
-            return result.pass();
+            // The attempts before this one (empty on the first), with their seconds and waits.
+            const passed = result.pass();
+            passed.toolDeliveryOutcome = Object.freeze({ attempts: attempt + 1, delivered: true, history: Object.freeze(history.slice()) });
+            return passed;
         }
         const providerError = isProviderError(result);
         const reason = (RETRY_REASONS[result.verdict] ?? result.verdict) + (providerError ? ', connection error before generating' : '');
         const details = describeAttempt(result.info);
-        history.push(summarizeAttempt(result));
+        history.push(summarizeAttempt(result, (Date.now() - attemptStart) / 1000));
         if (providerError ? errorRetries >= ERROR_RETRY_DELAYS.length : noCallRetries >= limit) {
             logSummary(`${label}: ${reason} (${request.source})${details}; gave up after ${noCallRetries} resend(s) for no call and ${errorRetries} for connection errors, passed on as it is`);
             const outcome = Object.freeze({ attempts: attempt + 1, last: history.at(-1), history: Object.freeze(history.slice()) });
@@ -2374,6 +2380,7 @@ async function fetchWithRetry(originalFetch, input, init, request) {
         controller.abort();
         if (providerError) {
             const wait = ERROR_RETRY_DELAYS[errorRetries++];
+            history[history.length - 1] = Object.freeze({ ...history.at(-1), waitSeconds: wait / 1000 });
             logSummary(`${label}: ${reason} (${request.source})${details}; sending again in ${wait / 1000}s (connection error ${errorRetries}/${ERROR_RETRY_DELAYS.length})`);
             globalThis.toastr?.info?.(getUiText().errorRetryToast(wait / 1000, errorRetries, ERROR_RETRY_DELAYS.length));
             await abortableDelay(wait, outer);
